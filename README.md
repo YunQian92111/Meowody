@@ -101,6 +101,6 @@ Meowody 以 **GNU General Public License v3.0 only** 发布，SPDX 标识为 `GP
 - 歌词解析与 QRC 解密实现参考/移植自 Lyricify-Lyrics-Helper（Apache-2.0）。
 - 其余 Rust 依赖及其许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [LICENSES](LICENSES)。
 
-## AI 辅助声明
+## AI 辅助说明
 
-本项目的代码、文档与发布工作由作者主导，并在编写、审查与修改过程中使用了 AI 编程助手。AI 辅助不改变本项目的 GPL-3.0-only 许可。
+本项目的部分代码、文档与发布准备工作借助 AI 编程工具完成。项目的 GPL-3.0-only 许可不受开发方式影响。
