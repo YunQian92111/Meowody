@@ -61,8 +61,8 @@ WizardStyle=modern
 ; {autopf} 而自动隐藏该页，用户改不了路径，不符合需求）。
 DisableDirPage=no
 DisableReadyMemo=no
-; 最小可用的 Windows 10 1809（wgpu 的 DX12 要求）
-MinVersion=10.0.17763
+; 仅面向 Windows 11（64 位）；未对 Windows 10 进行针对性适配。
+MinVersion=10.0.22000
 LicenseFile=..\LICENSE
 ; 批次 6：已运行实例的关闭由 [Code] 的 `--exit` 协议负责（优雅收尾 + 等单实例互斥体释放），
 ; 不走 Inno / Restart Manager 自带的 CloseApplications：旧版（≤1.5.1）把 WM_CLOSE 拦成
@@ -112,6 +112,9 @@ Source: "..\COPYRIGHT"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesn
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.md"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion skipifsourcedoesntexist
+; 由 tools\build.ps1 调用 tools\collect-licenses.ps1 自动生成；
+; 若缺失，ISCC 会直接报错，避免打出漏掉依赖许可证的安装包。
+Source: "..\target\third-party-licenses\*"; DestDir: "{app}\THIRD-PARTY-LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

@@ -19,16 +19,29 @@ Meowody 的产品交互与界面设计思路受到 **AF-Desktop** 及其前代 *
 
 ### 歌词来源
 
-在线歌词搜索功能通过公开接口访问第三方歌词服务（包括网易云音乐、QQ 音乐等）。这些服务的名称、歌词内容与相关数据的权利归各自权利人所有；本项目不声称对这些内容拥有任何权利。
+在线歌词搜索功能通过公开接口访问第三方歌词服务（目前仅适配网易云音乐，其他音乐软件尚未适配；代码中保留了其他歌词来源的实验性实现）。这些服务的名称、歌词内容与相关数据的权利归各自权利人所有；本项目不声称对这些内容拥有任何权利。第三方接口可能变更、限流或不可用，本项目不保证检索结果长期可用。项目本身不内置任何歌词内容。
 
 ## 3. Rust 依赖组件
 
 以下列表由 `cargo metadata` 生成，覆盖当前 `Cargo.lock` 解析出的全部第三方依赖（不包括 Meowody 自身的 workspace crates）。每个依赖的版权归其各自作者所有，并按其声明的许可证使用。
 
-- MIT、Apache-2.0、BSD、ISC、Zlib、Unicode-3.0、0BSD、Unlicense 等许可证的全文可在各依赖的 `Cargo.toml` / `LICENSE*` 文件中找到；项目已随附常用许可证全文：
-  - Apache License 2.0：[LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
-- 采用 **MPL-2.0** 的依赖（`option-ext`）的许可证全文见 [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)。
-- 采用 **CDLA-Permissive-2.0** 的依赖（`webpki-root-certs`）的许可证全文见 [LICENSES/CDLA-Permissive-2.0.txt](LICENSES/CDLA-Permissive-2.0.txt)。
+### 3.1 许可证文件收集与随附分发
+
+- 构建时由 `tools/collect-licenses.ps1`（`tools/build.ps1` 会自动调用）通过 `cargo metadata` 遍历全部 Cargo registry 依赖，收集各依赖源码包根目录下的 `LICENSE*`、`LICENCE*`、`NOTICE*`、`COPYING*`、`COPYRIGHT*`、`UNLICENSE*` 等许可证/声明文件，输出到 `target/third-party-licenses/`，并生成逐包索引 `INDEX.md`。
+- 安装包会将该目录整体安装到 `{app}\THIRD-PARTY-LICENSES\`；如果目录缺失，Inno Setup 编译会失败，避免发布缺少依赖许可证的安装包。
+- 当前 379 个依赖中，358 个包随源码附带许可证/声明文件（共 667 个文件）；其余 21 个包未随附独立文件（`block2`、`dispatch2`、`harfrust`、`jni`、`jni-macros`、`jni-sys-macros`、`libappindicator-sys`、`objc2`、`objc2-app-kit`、`objc2-core-foundation`、`objc2-core-graphics`、`objc2-encode`、`objc2-foundation`、`profiling`、`rustls-platform-verifier-android`、`uiautomation`、`uiautomation_derive`、`valuable`、`webview2-com`、`webview2-com-macros`、`webview2-com-sys`）。这些包按各自 `Cargo.toml` 声明的 SPDX 许可证使用，具体清单由构建时生成的 `INDEX.md` 记录。
+- 项目已随附所有实际出现的许可证的标准全文：
+  - Apache License 2.0：[LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)（含 LLVM exception 的文本另见 [LICENSES/LLVM-exception.txt](LICENSES/LLVM-exception.txt)）
+  - MIT：[LICENSES/MIT.txt](LICENSES/MIT.txt)
+  - ISC：[LICENSES/ISC.txt](LICENSES/ISC.txt)
+  - Zlib：[LICENSES/Zlib.txt](LICENSES/Zlib.txt)
+  - BSD-2-Clause：[LICENSES/BSD-2-Clause.txt](LICENSES/BSD-2-Clause.txt)
+  - BSD-3-Clause：[LICENSES/BSD-3-Clause.txt](LICENSES/BSD-3-Clause.txt)
+  - Unlicense：[LICENSES/Unlicense.txt](LICENSES/Unlicense.txt)
+  - 0BSD：[LICENSES/0BSD.txt](LICENSES/0BSD.txt)
+  - Unicode-3.0：[LICENSES/Unicode-3.0.txt](LICENSES/Unicode-3.0.txt)
+  - MPL-2.0：[LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt)（`option-ext`）
+  - CDLA-Permissive-2.0：[LICENSES/CDLA-Permissive-2.0.txt](LICENSES/CDLA-Permissive-2.0.txt)（`webpki-root-certs`）
 - 同时提供多种许可证选项的依赖，Meowody 按 `license` 字段所列的任一适用许可证使用；完整 SPDX 表达式列在下表中。
 
 | 组件 | 版本 | 许可证（SPDX） |
@@ -208,7 +221,7 @@ Meowody 的产品交互与界面设计思路受到 **AF-Desktop** 及其前代 *
 | `parking_lot` | 0.12.5 | MIT OR Apache-2.0 |
 | `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 |
 | `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 |
-| `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT |
+| `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 |
 | `png` | 0.18.1 | MIT OR Apache-2.0 |
 | `pollster` | 1.0.3 | MIT OR Apache-2.0 |
@@ -260,10 +273,10 @@ Meowody 的产品交互与界面设计思路受到 **AF-Desktop** 及其前代 *
 | `security-framework-sys` | 2.17.0 | MIT OR Apache-2.0 |
 | `self_cell` | 1.3.0 | Apache-2.0 OR GPL-2.0-only |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 |
-| `serde_core` | 1.0.229 | MIT OR Apache-2.0 |
-| `serde_derive` | 1.0.229 | MIT OR Apache-2.0 |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 |
+| `serde_core` | 1.0.230 | MIT OR Apache-2.0 |
+| `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
+| `serde_json` | 1.0.158 | MIT OR Apache-2.0 |
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 |
 | `sharded-slab` | 0.1.7 | MIT |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 |
@@ -413,4 +426,4 @@ Meowody 的产品交互与界面设计思路受到 **AF-Desktop** 及其前代 *
 | `zune-core` | 0.5.4 | MIT OR Apache-2.0 OR Zlib |
 | `zune-jpeg` | 0.5.15 | MIT OR Apache-2.0 OR Zlib |
 
-> 本表生成日期：2027-01-01；数据来源：`cargo metadata --offline --locked`。
+> 本表生成日期：2027-01-01；数据来源：`cargo metadata --offline --locked`（共 379 个 Cargo registry 依赖）。

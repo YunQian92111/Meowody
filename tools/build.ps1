@@ -10,6 +10,9 @@
 #   -Gate   Run formatting check, clippy (warnings as errors) and unit tests
 #           before the release build.
 #
+# After the release build, tools\collect-licenses.ps1 collects third-party
+# LICENSE/NOTICE files into target\third-party-licenses for the installer.
+#
 # The script locates cargo.exe in PATH. If link.exe from MSVC is not already
 # available, it looks for Visual Studio's vcvars64.bat and imports the MSVC /
 # Windows SDK environment. You can also run it from a Visual Studio Developer
@@ -83,7 +86,6 @@ try {
             }
         }
         $vcvarsCandidates += @(
-            'E:\vs\VC\Auxiliary\Build\vcvars64.bat',
             'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
             'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
             'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
@@ -123,6 +125,12 @@ try {
 
     $rc = Invoke-ToolStep -Name 'cargo build --release' -Arguments @('build', '--release', '--workspace')
     if ($rc -ne 0) { $failed += 'build' }
+
+    $collector = Join-Path $PSScriptRoot 'collect-licenses.ps1'
+    Write-Host ''
+    Write-Host '=== collect third-party licenses ===' -ForegroundColor Cyan
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $collector -CargoPath $Cargo
+    if ($LASTEXITCODE -ne 0) { $failed += 'licenses' }
 
     $exe = Join-Path $Root 'target\release\meowody.exe'
     $releaseDir = Join-Path $Root 'target\release'

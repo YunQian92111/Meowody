@@ -179,7 +179,7 @@ fn reduced_transparency_from_enable_transparency(enabled: i32) -> bool {
 /// 判定源：`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`
 /// 的 `EnableTransparency`（REG_DWORD）。与 `glass_menu` 的 `transparency_enabled`
 /// 读同一个值（那边是「透明开着吗」，这里是它的反义）。
-/// 批次 6 用它把静水护罩的 α ×1.8（`.18→.33 / .25→.42`，`MEDIA_BAR_SPEC` §6.3）。
+/// 它把静水护罩的 α ×1.8（`.18→.33 / .25→.42`）。
 pub fn system_reduced_transparency() -> bool {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,

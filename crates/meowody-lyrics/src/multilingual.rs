@@ -49,7 +49,7 @@ impl Default for SecondaryOrder {
 }
 
 impl SecondaryOrder {
-    /// 按**当前行文本的语言**选顺序（v0.4 §3.5.3，用户 m03299）。
+    /// 按**当前行文本的语言**选顺序（v0.4 §3.5.3，用户要求）。
     ///
     /// # 规则
     ///
@@ -506,7 +506,7 @@ mod tests {
 
     // ---- v0.4：第二行按语言选（§4.1 第 20/21 条）----
 
-    /// 日文歌：第二行优先翻译（用户 m03299「外语歌第二行显示中文翻译」）。
+    /// 日文歌：第二行优先翻译（用户要求「外语歌第二行显示中文翻译」）。
     #[test]
     fn japanese_song_prefers_translation() {
         let order = SecondaryOrder::for_text("夜に駆ける");

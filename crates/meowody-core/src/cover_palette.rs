@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 批次 5：封面柔光的取色（`MEDIA_BAR_SPEC` §3.1、§4.3）。
+//! 封面柔光的取色。
 //!
 //! 纯函数层：输入当前封面图（与 `cover_texture` 同一张 RGBA），输出一对
 //! **低饱和归一**后的颜色：

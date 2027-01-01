@@ -45,7 +45,7 @@ pub enum Segment {
 /// - CJK 标点、全角形式、竖排表示形式
 ///
 /// ASCII 与拉丁扩展**一律归旋转段** —— 这是「一个字母一个字母太蠢了」
-/// （用户 m03299）那条裁决的落点。
+/// 用户要求的落点。
 pub fn is_upright(c: char) -> bool {
     matches!(c,
         // CJK 统一表意（与 meowody-lyrics 的 `is_cjk` 同口径）
@@ -506,7 +506,7 @@ mod tests {
             "拉丁/数字/半角标点必须合并成整段 —— 原地拆字母正是用户否掉的"
         );
 
-        // 用户 m03299「一个字母一个字母的太蠢了」：这就是它的断言。
+        // 用户要求「一个字母一个字母的太蠢了」：这就是它的断言。
         for r in &rotated {
             assert!(r.chars().count() > 1, "出现单字符旋转段 {r:?}：单词被拆成了字母");
         }
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(split_segments("   "), vec![Segment::Rotated("   ".to_string())]);
     }
 
-    /// 韩文必须直立（用户 m03331 的效果图里韩文就是直立的）。
+    /// 韩文必须直立（用户提供的效果图里韩文就是直立的）。
     #[test]
     fn hangul_is_upright() {
         for c in ['\u{AC00}', '\u{D55C}', '\u{D7A8}'] {

@@ -15,6 +15,8 @@ Meowody 是一个面向 Windows 11 的任务栏音乐媒体条：把正在播放
 - **外观与设置**：浅色 / 深色 / 自动主题，透明、磨砂与玻璃质感外观；独立设置窗口（基于 WebView2）。
 - **隐私友好**：无遥测、无自动更新、无远程配置；需要的网络访问仅用于歌词检索。
 
+> 歌词说明：项目本身不内置任何歌词内容。在线歌词检索通过第三方公开接口获取，属于第三方服务；目前仅适配网易云音乐，其他音乐软件尚未适配。第三方接口可能变更、限流或不可用，本项目不保证检索结果长期可用；歌词及其相关内容的版权归原权利人所有，请遵守相应服务条款与版权规定。
+
 ## 系统要求
 
 - Windows 11（64 位）。本项目仅针对 Windows 11 适配，未对 Windows 10 进行针对性适配。
@@ -41,17 +43,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Gate
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Clean
 ```
 
-构建产物为 `target\release\meowody.exe`。
+构建产物为 `target\release\meowody.exe`。构建完成后，脚本会自动调用 `tools\collect-licenses.ps1`，从 Cargo 依赖源码目录收集各依赖随附的 `LICENSE*` / `NOTICE*` / `COPYING*` 等文件，生成 `target\third-party-licenses\`（含索引 `INDEX.md`），供安装包随附。
 
 ### 生成安装包
 
-安装 [Inno Setup 7](https://jrsoftware.org/isinfo.php)，先完成 release 构建，然后执行：
+安装 [Inno Setup 7](https://jrsoftware.org/isinfo.php)，先完成 release 构建（会同时生成 `target\third-party-licenses\`；若已单独构建过，也可先运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\collect-licenses.ps1`），然后执行：
 
 ```powershell
 ISCC.exe installer\meowody.iss
 ```
 
-安装包输出到 `dist\Meowody-2.6.1-setup.exe`。
+安装包输出到 `dist\Meowody-2.6.1-setup.exe`。安装目录中会随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\`（标准许可证全文）以及 `THIRD-PARTY-LICENSES\`（每个依赖包随附的许可证/声明文件与 `INDEX.md`）。
 
 ## 项目结构
 
@@ -76,6 +78,8 @@ ISCC.exe installer\meowody.iss
 Meowody 以 **GNU General Public License v3.0 only** 发布，SPDX 标识为 `GPL-3.0-only`。这意味着它适用 GPL v3 的条款，但**不适用**“或任何更高版本”（or later）选项。许可证全文见 [LICENSE](LICENSE)，详细版权说明见 [COPYRIGHT](COPYRIGHT)。
 
 你可以在 GPL-3.0 的条款下使用、修改、再分发本项目，包括收取费用或接受赞助；分发时须遵守 GPL-3.0 的源码提供、许可证与版权声明保留等要求。
+
+第三方依赖的许可证与版权声明：完整依赖清单及各依赖随附的许可证/声明文件会在构建时自动收集；未随附独立文件的依赖在自动生成的索引中注明，并适用其声明的 SPDX 许可及 `LICENSES\` 中的标准文本。详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [LICENSES](LICENSES)。
 
 ## 第三方与致谢
 

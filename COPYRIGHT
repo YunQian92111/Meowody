@@ -16,4 +16,5 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 The complete license text is provided in the LICENSE file at the
 repository root. Third-party components and their licenses are
-documented in THIRD-PARTY-NOTICES.md and the LICENSES directory.
+documented in THIRD-PARTY-NOTICES.md, the LICENSES directory, and the
+build-generated THIRD-PARTY-LICENSES directory (bundled in installers).

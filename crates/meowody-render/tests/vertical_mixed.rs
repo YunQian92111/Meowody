@@ -340,7 +340,7 @@ fn split_segments_keeps_cjk_upright_and_latin_whole() {
         "拉丁/数字/半角标点必须合并成整段 —— 原地拆字母正是用户否掉的"
     );
 
-    // 用户 m03299「一个字母一个字母的太蠢了」：这就是它的断言。
+    // 用户要求「一个字母一个字母的太蠢了」：这就是它的断言。
     for r in &rotated {
         assert!(r.chars().count() > 1, "出现单字符旋转段 {r:?}：单词被拆成了字母");
     }

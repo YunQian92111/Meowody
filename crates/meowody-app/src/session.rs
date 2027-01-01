@@ -1669,7 +1669,7 @@ impl Session {
     fn handle_tray_action(&mut self, action: TrayAction) -> Option<bool> {
         match action {
             // v0.4：控制区的三个按钮删掉之后，host 右键菜单成了
-            // 「上一首 / 下一首」的**唯一入口**（用户 m03339 指定的四项之一）。
+            // 「上一首 / 下一首」的**唯一入口**（用户要求的四项之一）。
             // 直接复用 `dispatch_action` —— 它已经把 UiAction 映射到 SMTC 调用，
             // 两条入口（曾有的按钮 / 现在的菜单）走同一条路，不会分叉。
             TrayAction::Previous => {
@@ -5726,7 +5726,7 @@ pub fn compute_placement_for_with_spacing(
 
 /// 方向**永远**由任务栏实际朝向决定。
 ///
-/// 用户裁决（m00743）：「能不能自动识别任务栏位置 然后自动匹配 就不要让用户
+/// 用户要求：「能不能自动识别任务栏位置 然后自动匹配 就不要让用户
 /// 自己瞎整方向了 软件自动识别一下就行呗」。
 ///
 /// 这推翻了 requirements 里 AC-6.5 的三档设置与 `OrientationMode` 枚举。
@@ -8180,7 +8180,7 @@ fn build_lyrics_with_motion(
             //
             // 旧代码 `.with_single_line(!vertical)` + 竖排 `scroll_px = 0`，
             // 理由是「竖向跑马灯读起来更晕」。但 v0.3 把竖排改成**一句只占
-            // 一列**（用户裁决 m08055「放不下就滚动，而不是折第二列」），
+            // 一列**（用户要求「放不下就滚动，而不是折第二列」），
             // 一屏只剩 12 个字，长句必然放不下——不滚就等于只看得到前 12 字，
             // 句尾永远看不到，这比「晕」严重得多。
             //

@@ -64,7 +64,7 @@ impl LyricSource {
         }
     }
 
-    /// 这个 AUMID 对应的应用**该不该去查歌词**（v0.4 §3.8.6，用户 m03335）。
+    /// 这个 AUMID 对应的应用**该不该去查歌词**（v0.4 §3.8.6，用户要求）。
     ///
     /// # 用户裁决
     ///
@@ -1376,7 +1376,7 @@ mod tests {
         }
     }
 
-    /// 视频类：不查（用户 m03335「视频类不查」）。
+    /// 视频类：不查（用户要求「视频类不查」）。
     #[test]
     fn video_apps_should_not_lookup() {
         for a in [
@@ -1791,7 +1791,7 @@ mod tests {
         assert_eq!(loose_string_from_value(&serde_json::json!(["x"])), "");
     }
 
-    /// **真实 QQ 响应形态**：`qrc` 是整数 0（抓包 `p22_qq_probe.py`）。
+    /// **真实 QQ 响应形态**：`qrc` 是整数 0（抓包样本实测）。
     /// 这条测试在修复前会红：serde 报 `invalid type: integer 0, expected a string`，
     /// 整条响应 from_str 失败 → 歌词空白。
     #[test]

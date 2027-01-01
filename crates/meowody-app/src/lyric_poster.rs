@@ -194,7 +194,7 @@ pub fn format_hover_time(position: Duration, duration: Duration) -> Option<Strin
     Some(format!("{} / {}", fmt(elapsed), fmt(total)))
 }
 
-/// hover 时间颜色（`MEDIA_BAR_SPEC` §6.2 / §6.3）。
+/// hover 时间颜色。
 ///
 /// - 静水深 `rgba(255,255,255,.78)`；静水浅 `rgba(15,22,32,.62)`；
 /// - 高对比：深 → `#FFF`、浅 → `#000`（全不透明）。
@@ -473,7 +473,7 @@ impl HoverTimeState {
 
 // ───────────────────────────── 无歌词兜底 / 纯音乐（§5.6） ─────────────────────────────
 
-/// 纯音乐占位文案（`♪ ` + 全角间隔后「纯音乐」；`MEDIA_BAR_SPEC` §5.6）。
+/// 纯音乐占位文案（`♪ ` + 全角间隔后「纯音乐」）。
 pub const INSTRUMENTAL_LINE: &str = "♪ 纯音乐";
 /// 歌名缺失时的兜底标题。
 pub const UNKNOWN_TITLE: &str = "未知歌曲";
