@@ -97,7 +97,7 @@ Meowody 以 **GNU General Public License v3.0 only** 发布，SPDX 标识为 `GP
 
 ## 第三方与致谢
 
-- **特别致谢 [AF-Desktop](https://github.com/AmorFate/AF-Desktop) 及其作者 AmorFate**：感谢 AF-Desktop 与旧版 AF Media Bar 在任务栏媒体条交互与界面设计上给予 Meowody 的启发，以及 AmorFate 的开源分享。AF-Desktop 的 Rust 版本采用 GPL-3.0-only；Meowody 不包含 AF-Desktop 或 AF Media Bar 的源代码，也不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。
+- **特别致谢 [AF-Desktop](https://github.com/AmorFate/AF-Desktop) 及其作者 AmorFate**：感谢 AF-Desktop 与旧版 AF Media Bar 在任务栏媒体条交互与界面设计上给予 Meowody 的启发，以及 AmorFate 的开源分享。AF-Desktop 的 Rust 版本采用 GPL-3.0-only；Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。
 - 歌词解析与 QRC 解密实现参考/移植自 Lyricify-Lyrics-Helper（Apache-2.0）。
 - 其余 Rust 依赖及其许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [LICENSES](LICENSES)。
 
