@@ -36,6 +36,7 @@ Meowody 是一个面向 Windows 11 的任务栏音乐媒体条：把正在播放
 - Windows 11（64 位）。本项目仅针对 Windows 11 适配，未对 Windows 10 进行针对性适配。
 - 支持 DirectX 12 的显卡（绘制层使用 wgpu 的 DX12 后端）。
 - Microsoft Edge WebView2 Runtime（Windows 11 通常已自带；用于设置窗口）。
+- 歌词来源：当前版本（v2.6.1）仅适配网易云音乐的在线歌词检索，其他音乐软件尚未适配；播放信息通过 Windows SMTC 读取，不限制播放器。项目不内置歌词，详见上方「歌词说明」。
 
 ## 构建
 
