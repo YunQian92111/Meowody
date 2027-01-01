@@ -1,6 +1,6 @@
 # Meowody
 
-Meowody 是一个面向 Windows 的任务栏音乐媒体条：把正在播放的歌曲信息、封面、歌词和实时音频频谱直接显示在 Windows 任务栏中，并提供一个独立的设置窗口。
+Meowody 是一个面向 Windows 11 的任务栏音乐媒体条：把正在播放的歌曲信息、封面、歌词和实时音频频谱直接显示在 Windows 任务栏中，并提供一个独立的设置窗口。
 
 > 当前版本：**v2.6.1**（2027-01-01）
 > 许可证：[GNU General Public License v3.0 only](LICENSE)
@@ -11,13 +11,13 @@ Meowody 是一个面向 Windows 的任务栏音乐媒体条：把正在播放的
 - **逐字歌词**：支持 LRC 与 QRC 歌词解析，提供整行/逐字高亮、换行与滚动动画。
 - **实时频谱**：通过 WASAPI loopback 捕获系统正在播放的音频，计算并绘制实时频谱。
 - **系统媒体会话**：通过 Windows SMTC（System Media Transport Controls）读取当前媒体信息与播放状态。
-- **歌词检索**：支持在线歌词搜索、匹配与本地缓存（使用网易云音乐、QQ 音乐等公开接口；歌词资源版权归原权利人所有）。
+- **歌词检索**：支持在线歌词搜索、匹配与本地缓存（目前仅适配网易云音乐，其他音乐软件尚未适配；歌词资源版权归原权利人所有）。
 - **外观与设置**：浅色 / 深色 / 自动主题，透明、磨砂与玻璃质感外观；独立设置窗口（基于 WebView2）。
 - **隐私友好**：无遥测、无自动更新、无远程配置；需要的网络访问仅用于歌词检索。
 
 ## 系统要求
 
-- Windows 10 1809（build 17763）或更高版本，64 位。
+- Windows 11（64 位）。本项目仅针对 Windows 11 适配，未对 Windows 10 进行针对性适配。
 - 支持 DirectX 12 的显卡（绘制层使用 wgpu 的 DX12 后端）。
 - Microsoft Edge WebView2 Runtime（Windows 11 通常已自带；用于设置窗口）。
 
@@ -79,14 +79,10 @@ Meowody 以 **GNU General Public License v3.0 only** 发布，SPDX 标识为 `GP
 
 ## 第三方与致谢
 
-- 产品交互与界面设计思路受到 **AF-Desktop / 旧版 AF Media Bar**（作者 AmorFate）的启发。AF-Desktop 的 Rust 版本采用 GPL-3.0-only。当前仓库不包含 AF-Desktop 的源代码，Meowody 也不是 AF-Desktop 的官方版本。
-- 歌词解析与 QRC 解密实现参考/移植自 **Lyricify-Lyrics-Helper**（Apache-2.0）。
+- 产品交互与界面设计思路受到 AF-Desktop / 旧版 AF Media Bar（作者 AmorFate）的启发。AF-Desktop 的 Rust 版本采用 GPL-3.0-only。Meowody 不是 AF-Desktop 的官方版本。
+- 歌词解析与 QRC 解密实现参考/移植自 Lyricify-Lyrics-Helper（Apache-2.0）。
 - 其余 Rust 依赖及其许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [LICENSES](LICENSES)。
 
 ## AI 辅助声明
 
-本项目的代码、文档与发布工作由作者主导，并在编写、审查与修改过程中使用了 AI 编程助手。作者对最终发布内容负责；AI 辅助不改变本项目的 GPL-3.0-only 许可。
-
-## 贡献
-
-欢迎通过 issue 与 pull request 反馈问题、改进代码。除非另有明确约定，提交的贡献按 GPL-3.0-only 授权。
+本项目的代码、文档与发布工作由作者主导，并在编写、审查与修改过程中使用了 AI 编程助手。AI 辅助不改变本项目的 GPL-3.0-only 许可。
