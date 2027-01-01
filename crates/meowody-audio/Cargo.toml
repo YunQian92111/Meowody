@@ -1,0 +1,31 @@
+[package]
+name = "meowody-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody WASAPI loopback + 下混 + FFT + 对数频段"
+
+# M6 引入：
+#   wasapi            —— WASAPI loopback（Direction::Render + Capture 流方向 ⇒ AUDCLNT_STREAMFLAGS_LOOPBACK）
+#   realfft           —— 实数 FFT（只算 N/2+1 个输出，比 rustfft 省一半）
+#   ringbuf           —— 采集线程 → 分析线程的无锁 SPSC 环形缓冲
+#   crossbeam-channel —— 分析线程 → 主线程的结果通道（§8.2 指定）
+#   thiserror         —— 错误类型
+#   windows           —— AvSetMmThreadCharacteristicsW（MMCSS）、HANDLE
+#   tracing           —— 日志埋点
+#
+# 明确**不依赖**：
+#   num-complex   —— 经 `realfft::num_complex` 再导出使用
+#   rubato / audioadapter / cpal / symphonia / dasp —— 均拒绝，理由各自记录
+#   meowody-render —— 单向依赖：Bars → BarState 的转换在 meowody-app 里做
+#   reqwest        —— AC-NF7.6：只在 meowody-lyrics 里
+[dependencies]
+meowody-core = { workspace = true }
+wasapi = { workspace = true }
+realfft = { workspace = true }
+ringbuf = { workspace = true }
+crossbeam-channel = { workspace = true }
+thiserror = { workspace = true }
+windows = { workspace = true }
+tracing = { workspace = true }

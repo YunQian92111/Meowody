@@ -1,0 +1,37 @@
+[package]
+name = "meowody-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody Win32 平台层：任务栏发现/嵌入/DPI/显示器/消息循环/托盘/单实例"
+
+# M2 引入：windows（分层窗口 UpdateLayeredWindow、GDI DIB、DPI）。
+# M3 引入：tray-icon + muda（托盘与右键菜单）、thiserror（具名错误）、tracing（日志埋点）。
+#
+# 仍未引入（按里程碑逐个加，避免 unused dependency 警告）：
+#   uiautomation —— M8 的副屏通知区探测（M3 决定不引入）
+#   tracing-appender —— M9 的日志滚动（AC-NF5.2）
+[dependencies]
+meowody-core = { workspace = true }
+windows = { workspace = true }
+# v2.4.0 真透明：Compositor 的 Visual::SetSize 需要 windows_numerics::Vector2。
+windows-numerics = { workspace = true }
+tray-icon = { workspace = true }
+muda = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uiautomation = { version = "0.25.3", default-features = false, features = ["control", "input"] }
+# 批次 1 技术验证（隐藏开关，默认不启用）：
+#   - webview2-com + windows061：WebView2 设置窗实验模块 `web_settings`
+#   - serde / serde_json：页面 ↔ host 的 JSON 消息
+webview2-com = { workspace = true }
+windows061 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# 下一轮 P2：菜单/托盘文字从 GDI DrawTextW 换成 cosmic-text + SwashCache 遮罩（真实字重 / 亚像素字形）。
+cosmic-text = { workspace = true }
+
+[dev-dependencies]
+# 仅 `examples/web_settings_demo.rs` 使用：RUST_LOG 过滤的 tracing 日志输出到 stdout。
+tracing-subscriber = { workspace = true }

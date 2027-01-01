@@ -1,0 +1,19 @@
+# 构建配置。
+#
+# # 为什么必须静态链接 CRT（AC-NF1.4「单文件、无外部 dll」）
+#
+# Rust 的 MSVC 目标**默认**用 `/MD`（动态链接 CRT），于是 release 二进制的导入表里
+# 会带上 `VCRUNTIME140.dll`。这个 dll 确实随 Windows 10/11 附带，但它是一条
+# **直接导入**（实测 `延迟导入目录 rva=0x0`）—— 缺了它进程启动不了，而且它属于
+# 「外部 dll」，与 AC-NF1.4 的字面要求不符。
+#
+# `+crt-static` 把 CRT 静态链进来，实测：
+# - `VCRUNTIME140.dll` 从导入表消失；
+# - 二进制 14,838,272 → 15,057,408 字节（+219,136，约 +0.2 MiB），仍在 16 MB 内；
+# - 剩下的导入项全部是 System32 里的 Windows 组件（combase / avrt / msimg32 /
+#   bcryptprimitives 等），由 TrustedInstaller 持有，属操作系统本身。
+#
+# 注意：`RUSTFLAGS` 环境变量与这里的 `rustflags` **不能同时设置**，后者会被忽略。
+# 所以写在这里，不要靠环境变量。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,31 @@
+[package]
+name = "meowody-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody 组合根：事件总线、状态机、设置、诊断"
+
+# M3 起：session 把平台层 / 渲染层 / 纯逻辑层组合成可运行的会话。
+# windows 用于消息泵与 TaskbarCreated 注册（session 的纯逻辑已抽到 compute_placement
+# 并由单测覆盖，unsafe 只出现在消息泵这几个标准调用上）。
+# M9：配置文件读写（§8.7）。`directories` 解析 `%LOCALAPPDATA%\Meowody`，
+# `toml` 解析/生成人可读配置文件，`serde` 由 `meowody-core` 的配置结构提供。
+# `tracing-appender` 提供按 5 MiB × 5 滚动的日志（AC-NF5.2）——它在 bin 里初始化，
+# 但滚动策略常量放这里，见 `meowody_app::logging`。
+[dependencies]
+meowody-core = { workspace = true }
+meowody-win = { workspace = true }
+meowody-render = { workspace = true }
+meowody-media = { workspace = true }
+meowody-audio = { workspace = true }
+meowody-lyrics = { workspace = true }
+windows = { workspace = true }
+tracing = { workspace = true }
+directories = { workspace = true }
+toml = { workspace = true }
+serde = { workspace = true }
+# 批次 6：无歌词结果缓存（`no_lyrics_cache.rs`）用 JSON 持久化（原子写）。
+serde_json = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }

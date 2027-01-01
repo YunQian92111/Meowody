@@ -1,0 +1,20 @@
+[package]
+name = "meowody-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody 纯函数层：Epx/Px 换算、四向几何、布局、状态模型、配置结构"
+
+# 本 crate 是依赖链叶子：不依赖 `windows`、不依赖任何其它 meowody crate、
+# 也不做任何 IO（`#![forbid(unsafe_code)]`）。
+#
+# 唯一的两个依赖都是「数据形状」而不是「能力」：
+# - `serde`：配置结构要能 Serialize/Deserialize（§8.7）；
+# - `toml` **只在 dev-dependencies**：单测里验证「人可读、可手改」的往返，
+#   产品代码不碰文件格式（真正的读写盘在 `meowody-app::config`）。
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }

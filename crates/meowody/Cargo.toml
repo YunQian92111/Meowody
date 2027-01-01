@@ -1,0 +1,22 @@
+[package]
+name = "meowody"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody 二进制入口（thin main，只做 wiring）"
+# 让 `env!("CARGO_PKG_DESCRIPTION")` 之类在别处可用；这里主要为了下面 winresource 的元数据。
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+meowody-app = { workspace = true }
+meowody-win = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[build-dependencies]
+# 只做一件事：把 assets/meowody.ico 与 version 信息写进 exe 的资源段。
+# **不生成 manifest**——DPI 感知是运行时调的（`enable_per_monitor_v2()`），
+# 在 manifest 里声明会与运行时调用重复，反而让「失败可降级」的设计失效。
+winresource = { workspace = true }

@@ -1,0 +1,25 @@
+[package]
+name = "meowody-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody SMTC 媒体层：会话读取、播放控制、封面、快照去抖"
+
+# M4 引入：
+#   windows           —— Media_Control（SMTC）、Storage_Streams（缩略图）、Win32_System_Com（MTA）
+#   image             —— 封面解码（png/jpeg/webp，关默认特性）
+#   crossbeam-channel —— §8.2 指定的单一操作闸门
+#   tracing           —— 日志埋点
+#
+# 明确**不依赖**（AC-NF7.6 的边界）：
+#   reqwest      —— 只在 meowody-lyrics 里
+#   meowody-render / meowody-win —— 本层只吐纯数据快照
+[dependencies]
+meowody-core = { workspace = true }
+windows = { workspace = true }
+image = { workspace = true }
+crossbeam-channel = { workspace = true }
+windows-future = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }

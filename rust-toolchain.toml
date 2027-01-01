@@ -1,0 +1,6 @@
+# 钉住工具链：rustc 1.100.1，target x86_64-pc-windows-msvc。
+# 使用 rustup 的机器首次进入仓库时会自动安装该工具链。
+[toolchain]
+channel = "1.100.1"
+profile = "default"
+components = ["clippy", "rustfmt"]

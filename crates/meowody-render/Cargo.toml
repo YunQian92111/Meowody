@@ -1,0 +1,24 @@
+[package]
+name = "meowody-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody wgpu 渲染：设备、表面、图元、glyphon 文字、帧策略"
+
+# M2 引入：wgpu（离屏渲染 + 回读）、bytemuck（顶点 POD）、pollster（同步等 future）。
+# 本 crate **不依赖 windows**：呈现由 meowody-win 负责（R-1 三条候选对本层透明，
+# 也满足 AC-NF7.6「render 的依赖图里不得出现 reqwest」的边界纪律）。
+#
+# 尚未引入（按里程碑逐个加，避免 unused dependency 警告）：
+# M7 引入：glyphon 0.12 依赖 cosmic-text 0.19 + wgpu 30，
+# 与本项目的 wgpu 版本族一致（已实测可编译并跑通离屏渲染）。
+#   image —— M4 封面解码（在 meowody-media）
+[dependencies]
+meowody-core = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+pollster = { workspace = true }
+glyphon = { workspace = true }
+cosmic-text = { workspace = true }
+tracing = { workspace = true }

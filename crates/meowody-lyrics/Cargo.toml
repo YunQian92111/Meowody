@@ -1,0 +1,34 @@
+[package]
+name = "meowody-lyrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meowody 歌词：LRC/QRC 解析、网易云/QQ 检索、缓存、呈现选择（含歌词多语言）"
+
+# 本 crate 负责歌词解析、检索、缓存与呈现选择：
+#   reqwest            —— HTTP 检索（仅在本 crate 使用）
+#   tokio              —— 歌词 worker 运行时
+#   serde / serde_json —— 接口响应解析
+#   opencc-jieba-rs    —— 繁简转换（纯 Rust + 内嵌词典）
+#   base64             —— QQ 接口的 lyric/trans/roma 为 base64 编码
+#   percent-encoding   —— 歌名 / 艺人的 URL 转义
+#   des / flate2       —— QRC 的 3DES + zlib 解密
+#   thiserror / tracing —— 错误与日志
+# 文字渲染由 meowody-render 负责，本层只产出纯文本。
+[dependencies]
+meowody-core = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+opencc-jieba-rs = { workspace = true, default-features = false }
+base64 = { workspace = true }
+percent-encoding = { workspace = true }
+crossbeam-channel = { workspace = true }
+# v0.4.x：QRC 解密（3DES + zlib）。只在 `qrc` 模块用。
+des = { workspace = true }
+flate2 = { workspace = true }

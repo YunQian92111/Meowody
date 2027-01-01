@@ -1,0 +1,67 @@
+# cargo-deny 配置（规则依据：本项目 GPL-3.0-only 许可 + 禁止自联网依赖）
+#
+# 用法：cargo deny check
+# 注意：cargo-deny 不在 rustup 组件里，需单独 `cargo install cargo-deny --locked`。
+# 注意：cargo-deny 需单独安装；未实际跑过不得写成"已通过"。
+
+[graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+]
+all-features = true
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = []
+
+[licenses]
+version = 2
+# 本项目自身 GPL-3.0-only；第三方依赖只允许与 GPL-3.0 兼容的宽松许可，
+# 以及当前实际使用的 MPL-2.0（option-ext）与 CDLA-Permissive-2.0（webpki-root-certs）。
+# 其他 GPL / AGPL / LGPL 依赖须经审查后才能放行。
+#
+# 注意 `[licenses] allow` 里的条目若在依赖图里没出现，cargo-deny 会报
+# `warning[license-not-encountered]`（M0 实测：M0 的树只有 0 个第三方 crate，因此每个条目都报）。
+# 这类告警在**空壳阶段是预期行为**，不是配置错误；等 M2/M3 引入 wgpu/windows 后自然消失。
+# 只把真正会出现在树里的许可证留在这里，避免长期噪音。
+allow = [
+    "GPL-3.0-only",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "0BSD",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# 内部 crate 之间用 `{ workspace = true }`（path 依赖）在 cargo-deny 眼里是 `*` 通配，
+# 这里放行 path 通配，但对 registry 依赖仍然禁止裸 `*`（M0 实测：不放行会报
+# `error[wildcard]: found 2 wildcard dependencies for crate 'meowody'`）。
+allow-wildcard-paths = true
+# NF-7.6：依赖树里不得出现会自行联网的 TLS / 网络栈实现。
+deny = [
+    { name = "openssl-sys", reason = "NF-7.6：禁止引入系统 OpenSSL（会自行联网/依赖系统证书栈）" },
+    { name = "native-tls", reason = "NF-7.6：TLS 必须走纯 Rust rustls，禁止 native-tls" },
+    { name = "curl-sys", reason = "NF-7.6：禁止 curl 网络栈" },
+    { name = "zhconv", reason = "未采用：歌词繁简转换使用 opencc-jieba-rs" },
+]
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

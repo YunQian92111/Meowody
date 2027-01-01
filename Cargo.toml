@@ -1,0 +1,197 @@
+[workspace]
+resolver = "3"      # edition 2024 配 resolver 3
+members = [
+    "crates/meowody-core",
+    "crates/meowody-win",
+    "crates/meowody-render",
+    "crates/meowody-media",
+    "crates/meowody-audio",
+    "crates/meowody-lyrics",
+    "crates/meowody-app",
+    "crates/meowody",
+]
+
+[workspace.package]
+version = "2.6.1"
+edition = "2024"
+rust-version = "1.92"      # 由 tray-icon/muda 决定，不要降
+license = "GPL-3.0-only"
+authors = ["YunQian"]
+repository = "https://github.com/YunQian92111/Meowody"
+
+# 依赖版本的唯一权威在这里：任何 crate 都不许就地写版本号，只许 `{ workspace = true }`。
+#
+# 本表**只收录已经真正被某个 crate 使用的依赖**。原因：Cargo 对「声明了但没被任何代码引用的
+# 依赖」会发 `unused dependency` 警告，而 M0 的出口条件要求构建零警告；把 §1.3 的 40 个 crate
+# 一次性全塞进来必然产生几十条噪音，且它们是死代码。
+#
+# 本表就是依赖版本的唯一契约：只收录真正被使用的依赖；每引入新依赖就在这里登记，
+# 并在对应 crate 的 [dependencies] 里以 `{ workspace = true }` 引用。
+[workspace.dependencies]
+# 内部 crate（依赖方向单向：meowody → app → {core,win,render,media,audio,lyrics}）
+# 显式带 version 而不是只写 path：只写 path 时解析出的 req 是 `*`，cargo-deny 的
+# `wildcards = "deny"` 会判为通配依赖（M0 实测：allow-wildcard-paths 对
+# `{ workspace = true }` 继承的 path 依赖不生效）。带 version 后既是 path 依赖、
+# 又有精确版本区间，规则与发布用的约定一致。
+meowody-core = { version = "2.6.1", path = "crates/meowody-core" }
+meowody-win = { version = "2.6.1", path = "crates/meowody-win" }
+meowody-render = { version = "2.6.1", path = "crates/meowody-render" }
+meowody-media = { version = "2.6.1", path = "crates/meowody-media" }
+meowody-audio = { version = "2.6.1", path = "crates/meowody-audio" }
+meowody-lyrics = { version = "2.6.1", path = "crates/meowody-lyrics" }
+meowody-app = { version = "2.6.1", path = "crates/meowody-app" }
+
+# ---- M2 引入（渲染 + 呈现）----
+# wgpu 只开 dx12 后端：本产品只跑 Windows，关掉 vulkan/gles/metal/webgpu 可显著缩短
+# 编译时间与二进制体积（§1.3 的依赖卫生要求）。`wgsl` 必须留，自绘 quad 用它。
+# default-features = false 后仍需 `std`，否则 wgpu 走 no_std 分支。
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "dx12", "wgsl"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+pollster = { version = "1.0.3" }
+# ---- M3 引入（托盘 / 菜单 / 日志）----
+# tray-icon 与 muda 是 §1.3 指定；两者同属 tauri-apps，版本需互相兼容。
+tray-icon = { version = "0.27.0" }
+muda = { version = "0.22.0" }
+thiserror = { version = "2.0.21" }
+tracing = { version = "0.1.44" }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# ---- M4 引入（媒体层）----
+# image：封面解码。关默认特性，只留实际会用到的三种格式（省掉 tiff/gif/bmp/exr/avif 等解码器）。
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+crossbeam-channel = { version = "0.5.17" }
+windows-future = { version = "0.3.2" }
+# ---- M7 引入（歌词 + 文字绘制）----
+# 文字渲染：glyphon 0.12 依赖 cosmic-text 0.19 + wgpu 30，与本项目版本族一致。
+glyphon = { version = "0.12.0" }
+cosmic-text = { version = "0.19.0" }
+# 歌词检索：reqwest **只允许被 meowody-lyrics 依赖**（AC-NF7.6）。
+# 关默认特性、只留 rustls + json + gzip + charset + http2：
+#   - 不用 native-tls（deny.toml 已禁），TLS 走纯 Rust rustls；
+#   - `rustls-native-certs` **不是有效 feature**（M0 实测，见 §13 v2.1.3）。
+# `rustls` feature 会强制拉 aws-lc-rs（一个 C 实现，约 3–5 MB）。
+# 改用 `rustls-no-provider` 自己指定 **ring** 作为 provider —— 纯 Rust、体积小得多。
+# ring 已在依赖树里（rustls 的另一可选后端），不新增下载。
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls-no-provider",
+    "json",
+    "gzip",
+    "charset",
+    "http2",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154" }
+# 繁简转换：**opencc-jieba-rs（MIT，纯 Rust + 内嵌 zstd 词典）**，
+# 不是 opencc-rust —— 后者是 C++ OpenCC 的 FFI 绑定，需要外部 libopencc/dll，
+# 破坏 AC-NF1.4「单文件无外部 dll」。
+opencc-jieba-rs = { version = "0.9.0" }
+base64 = { version = "0.23.1" }
+percent-encoding = { version = "2.3.2" }
+# v0.4.x：QQ 音乐 QRC 解密（3DES + zlib）。3DES 用 RustCrypto 的 `des`
+# （MIT/Apache-2.0 双许可），zlib 用 `flate2`。**不要自己写 DES**
+# （算法参考 Lyricify-Lyrics-Helper，Apache-2.0）。
+des = { version = "0.9.0" }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+# ---- M9 引入（配置 + 日志 + 打包）----
+# 配置路径：`directories 6` 按 §1.3 指定，解析出 `%LOCALAPPDATA%\Meowody\`。
+directories = { version = "6.0.0" }
+# 配置文件格式：toml（§1.3）。**只在 `meowody-app::config` 与 core 的单测里用**。
+toml = { version = "0.9.12" }
+# 日志滚动：`tracing-appender` 的 rolling 层按 5 MiB 切、保留 5 个（AC-NF5.2）。
+tracing-appender = { version = "0.2.5" }
+# 构建期资源：把图标与 manifest 嵌进 exe（M9 打包，§M9「winresource 嵌图标/manifest」）。
+# **只在 `meowody` 的 build-dependencies 里**，不进任何运行时依赖树。
+winresource = { version = "0.1.34" }
+
+# ---- 批次 1 技术验证（隐藏开关实验；默认仍走旧原生设置窗/菜单）----
+# WebView2：微软 Evergreen Runtime 由系统提供；webview2-com 在 MSVC 下静态链接
+# WebView2LoaderStatic，不产生外部 dll（单文件约束）。它使用 windows 0.61 的类型，
+# 因此单独以 `windows061` 别名引入同族 0.61.3（与本树 0.62 不共享类型，只在边界转换 HWND）。
+webview2-com = { version = "0.38.2" }
+windows061 = { package = "windows", version = "0.61.3", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# ---- M6 引入（音频频谱）----
+# wasapi：它自己依赖 windows ^0.62.2（与全树统一版本一致），不会产生重名组。
+wasapi = { version = "0.28.0" }
+# realfft 依赖 rustfft 6.4.1 + num-complex + num-traits。
+# **不单独声明 num-complex**：realfft 已 `pub use rustfft::num_complex`，
+# 另声明会造成将来版本漂移时的两份类型。
+realfft = { version = "3.5.1" }
+# ringbuf 0.6 是 traits 化重写版（API 与 0.5 不同），按 traits 化 API 使用。
+ringbuf = { version = "0.6.0" }
+
+# ---- M2 引入（Win32 平台层）----
+# 版本策略：全树统一 0.62.2（与 wgpu-hal / gpu-allocator / wasapi 对齐）。
+# features 按里程碑逐个加，M2 只加分层窗口与任务栏发现需要的。
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_Security",
+    # M4：SMTC + 缩略图读取 + COM 线程初始化
+    "Media_Control",
+    "Foundation",
+    # v2.4.0 真透明：DispatcherQueueController / CreateDispatcherQueueController。
+    "System",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_System_Com",
+    # M5：单调时钟（AC-3.4）——QueryUnbiasedInterruptTime 在 WindowsProgramming 里，
+    # 不在 kernel32 的 Performance 分组下（实测）
+    "Win32_System_WindowsProgramming",
+    # M5：GetSystemTimePreciseAsFileTime（算播放器上报时间戳的新鲜度）
+    "Win32_System_SystemInformation",
+    # M5：SetCapture/ReleaseCapture（进度条拖动必须捕获鼠标）
+    "Win32_UI_Input_KeyboardAndMouse",
+    # M9：ShellExecuteW 打开日志文件夹（AC-NF5.1）；注册表读 AppsUseLightTheme（主题 Auto 档）
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    # M9：EmptyWorkingSet + K32GetProcessMemoryInfo（AC-NF1.3 工作集修剪）
+    "Win32_System_ProcessStatus",
+    # v0.4：UIA 图标占用探测（§3.9）。TreeScope_* / UIA_*ControlTypeId 在 Accessibility。
+    "Win32_UI_Accessibility",
+    # v1.4 批次 4：设置窗口滚动条（SetScrollInfo 在 Win32::UI::Controls）。
+    "Win32_UI_Controls",
+    # v0.4.x：抖音 / B站 的封面要显示应用自己的 logo。
+    # CreateToolhelp32Snapshot / Process32FirstW 在 System::Diagnostics::ToolHelp。
+    "Win32_System_Diagnostics_ToolHelp",
+    # 批次 1 技术验证：右键菜单玻璃材质（DWM 系统底板 / 圆角 / 阴影）与自绘用 D2D/DirectWrite。
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Imaging",
+    # P5：菜单/显示同步定时器精度（timeBeginPeriod / timeEndPeriod）。
+    "Win32_Media",
+    # v2.4.0 真透明：Windows.UI.Composition 桌面窗合成
+    # （CreateHostBackdropBrush 提供系统模糊底图；玻璃档用透明色刷直透桌面）。
+    # 不依赖 Win2D / GaussianBlurEffect：Step 0 实测 HostBackdropBrush 已是系统模糊背景。
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+] }
+# v2.4.0 真透明：Compositor 的 Visual::SetSize 等需要 windows_numerics::Vector2
+# （windows 0.62 的 Foundation::Numerics 模块不重导出 Vector2，直接依赖同版本 0.3.1）。
+windows-numerics = "0.3.1"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
