@@ -4,6 +4,20 @@ Meowody 是一个面向 Windows 11 的任务栏音乐媒体条：把正在播放
 
 > 当前版本：**v2.6.1**（2027-01-01）
 > 许可证：[GNU General Public License v3.0 only](LICENSE)
+> 平台：Windows 11 x64
+
+**下载与获取**：[下载安装包（Meowody-2.6.1-setup.exe）](https://github.com/YunQian92111/Meowody/releases/download/v2.6.1/Meowody-2.6.1-setup.exe) · [独立可执行文件](https://github.com/YunQian92111/Meowody/releases/download/v2.6.1/meowody.exe) · [SHA256 校验值](https://github.com/YunQian92111/Meowody/releases/download/v2.6.1/SHA256SUMS.txt) · [全部版本](https://github.com/YunQian92111/Meowody/releases)
+
+## 下载与获取
+
+| 文件 | 说明 | 下载 |
+| --- | --- | --- |
+| `Meowody-2.6.1-setup.exe` | Inno Setup 安装包（推荐）；安装目录随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\` 与每个依赖的许可证文件 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.6.1/Meowody-2.6.1-setup.exe) |
+| `meowody.exe` | 独立可执行文件，无需安装 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.6.1/meowody.exe) |
+| `SHA256SUMS.txt` | 上述两个文件的 SHA256 校验值 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.6.1/SHA256SUMS.txt) |
+
+- [v2.6.1 Release 页面](https://github.com/YunQian92111/Meowody/releases/tag/v2.6.1) ｜ [最新版本](https://github.com/YunQian92111/Meowody/releases/latest) ｜ [全部历史版本](https://github.com/YunQian92111/Meowody/releases)
+- 安装前请确认系统为 **Windows 11（64 位）**，具体要求见下方「系统要求」。也可按「构建」章节从源码自行编译。
 
 ## 功能
 
@@ -53,7 +67,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Clean
 ISCC.exe installer\meowody.iss
 ```
 
-安装包输出到 `dist\Meowody-2.6.1-setup.exe`。安装目录中会随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\`（标准许可证全文）以及 `THIRD-PARTY-LICENSES\`（每个依赖包随附的许可证/声明文件与 `INDEX.md`）。
+安装包输出到 `dist\Meowody-2.6.1-setup.exe`。安装目录中会随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\`（标准许可证全文）以及 `THIRD-PARTY-LICENSES\`（每个依赖包随附的许可证/声明文件与 `INDEX.md`）。不想自行构建的话，可直接使用上方「下载与获取」中已编译好的发布文件。
 
 ## 项目结构
 
