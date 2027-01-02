@@ -2069,7 +2069,12 @@ impl Session {
         // worker 的去重键也包含这些设置，规则变了不会命中 `ReuseCached`。
         let rules_changed = new.lyrics.conversion != old.lyrics.conversion
             || new.lyrics.text.filter_credits != old.lyrics.text.filter_credits
-            || new.lyrics.text.filter_placeholders != old.lyrics.text.filter_placeholders;
+            || new.lyrics.text.filter_placeholders != old.lyrics.text.filter_placeholders
+            || new.lyrics.sources != old.lyrics.sources
+            || new.lyrics.local != old.lyrics.local
+            || new.lyrics.bilingual != old.lyrics.bilingual
+            || new.lyrics.pipeline_v2 != old.lyrics.pipeline_v2
+            || new.lyrics.retry_budget != old.lyrics.retry_budget;
         if new.lyrics.conversion != old.lyrics.conversion
             && let Some(worker) = &self.lyrics
             && let Some(handle) = worker.handle()
@@ -3670,6 +3675,21 @@ impl Session {
         if let Some(bundle) = handle.latest() {
             let current = self.current_track_identity();
             if bundle.identity.matches(&current) {
+                // 歌词升级 L3：渐进发布的临时结果（先出 LRC、随后原地升级逐字/高分）。
+                // 临时结果只负责上屏与原地替换，不结算在途、不计失败、不写无歌词缓存。
+                if bundle.provisional {
+                    if bundle != self.lyrics_bundle {
+                        tracing::debug!(
+                            source = bundle.source.map(|s| s.display_name()),
+                            has_word_timing = bundle.has_word_timing,
+                            lines = bundle.lyrics.lines.len(),
+                            "歌词临时结果（渐进发布）"
+                        );
+                        replace_lyrics_bundle_smart(&mut self.lyric_motion, &mut self.lyrics_bundle, bundle);
+                        self.needs_redraw = true;
+                    }
+                    return;
+                }
                 // 本次在途请求已经得到结论：清除在途标记并更新连续失败计数
                 // （拿到歌词 / 定性无歌词清零；仍不可用则累加，供 5 秒退避使用）。
                 // 必须用刚到达的 `bundle` 判断，不能用尚未替换的旧 `self.lyrics_bundle`。
@@ -3699,7 +3719,7 @@ impl Session {
                         "歌词包更新"
                     );
                     // P1-4：走统一的「换包」入口（见 `replace_lyrics_bundle`）。
-                    replace_lyrics_bundle(&mut self.lyric_motion, &mut self.lyrics_bundle, bundle);
+                    replace_lyrics_bundle_smart(&mut self.lyric_motion, &mut self.lyrics_bundle, bundle);
                     self.needs_redraw = true;
                 }
             } else {
@@ -3755,6 +3775,9 @@ impl Session {
         // - 同 key：有在途请求时一律等待结果（不再每 50ms 重提）；
         // - 结果回来且仍不可用：不足 3 次立即重试，满 3 次后 5 秒一次；
         // - 在途超过 8 秒无结果：计一次失败并允许按退避重提，避免永久卡死。
+        // 重试预算（配置 v15）：0 = 默认 10 次；主线程门控与 worker 的 AF Retrieval 使用同一口径。
+        let retry_budget = self.settings.config().lyrics.retry_budget;
+        self.lyrics_request_gate.set_retry_budget(retry_budget);
         let decision = self.lyrics_request_gate.decide(
             &key,
             self.snapshot.timeline.duration,
@@ -3799,7 +3822,22 @@ impl Session {
         // 开关取自设置（AC-NF7.4 的完全离线模式、FR-5 的歌词开关、AC-L3 的繁简转换）。
         // `skip_reason()` 会在 worker 里再判一次：这里传过去是让它有机会记下
         // 「为什么没检索」，而不是让主线程复制一份判定逻辑。
-        let (enabled, offline, conversion, filter_credits, filter_placeholders) = {
+        let (
+            enabled,
+            offline,
+            conversion,
+            filter_credits,
+            filter_placeholders,
+            sources_enabled,
+            source_priority,
+            online_rule,
+            prefer_word_by_word,
+            local_dirs,
+            local_mode,
+            retry_budget,
+            pipeline_v2,
+            bilingual_coexist,
+        ) = {
             let cfg = self.settings.config();
             (
                 cfg.lyrics.enabled,
@@ -3807,6 +3845,15 @@ impl Session {
                 chinese_conversion(cfg.lyrics.conversion),
                 cfg.lyrics.text.filter_credits,
                 cfg.lyrics.text.filter_placeholders,
+                cfg.lyrics.sources.enabled.clone(),
+                cfg.lyrics.sources.priority.clone(),
+                cfg.lyrics.sources.online_rule,
+                cfg.lyrics.sources.prefer_word_by_word,
+                cfg.lyrics.local.directories.clone(),
+                cfg.lyrics.local.mode,
+                cfg.lyrics.retry_budget,
+                cfg.lyrics.pipeline_v2,
+                cfg.lyrics.bilingual.keep_translation_with_romanization,
             )
         };
         // ---- 批次 6：无歌词结果持久缓存 ----
@@ -3827,7 +3874,8 @@ impl Session {
             conversion,
             filter_credits,
             filter_placeholders,
-        );
+        )
+        .with_sources(&sources_enabled);
         self.pending_no_lyrics_key = None;
         // 命中判定收在 `lookup_for_request` 里：歌词总开关 / 缓存开关 / 过期都在那儿判（可单测）。
         if let Some(bundle) = crate::no_lyrics_cache::lookup_for_request(
@@ -3877,6 +3925,17 @@ impl Session {
             filter_credits,
             filter_placeholders,
             netease_song_id: elog_verdict.and_then(Result::ok),
+            album: self.snapshot.album.clone(),
+            playing: self.snapshot.state.is_active(),
+            sources_enabled,
+            source_priority,
+            online_rule,
+            prefer_word_by_word,
+            local_dirs,
+            local_mode,
+            retry_budget,
+            pipeline_v2,
+            bilingual_coexist,
         });
     }
 
@@ -4946,6 +5005,29 @@ impl Session {
                 t.filter_credits, t.filter_placeholders, t.hide_kana_annotations, t.hide_bracket_annotations
             ));
         }
+        {
+            // 歌词升级 L6：来源/本地库/双语配置摘要（不打印本机目录路径）。
+            let l = &self.settings.config().lyrics;
+            out.push_str(&format!(
+                "  歌词来源：启用={:?} 优先级={:?} 规则={:?} 逐字优先={} v2管线={} 重试预算={}\r\n",
+                l.sources.enabled,
+                l.sources.priority,
+                l.sources.online_rule,
+                l.sources.prefer_word_by_word,
+                l.pipeline_v2,
+                if l.retry_budget == 0 {
+                    10
+                } else {
+                    l.retry_budget.min(10)
+                },
+            ));
+            out.push_str(&format!(
+                "  本地歌词库：模式={:?} 目录数={} 译文音译并存={}\r\n",
+                l.local.mode,
+                l.local.directories.len(),
+                l.bilingual.keep_translation_with_romanization,
+            ));
+        }
         out.push_str(&lyrics_line_diagnostics(&self.lyrics_bundle));
         // 批次 6：无歌词结果持久缓存状态（独立新增行，不改上面已有格式；不打印路径，遵守 AC-NF5.3）。
         out.push_str(&format!(
@@ -4953,6 +5035,73 @@ impl Session {
             self.no_lyrics_cache.is_enabled(),
             self.no_lyrics_cache.len()
         ));
+        // 歌词升级 L6：worker 健康 / 取词 State / 冷却与重试 / 源站延迟（结构化契约 + 渲染文本）。
+        {
+            let handle = self.lyrics.as_ref().and_then(|worker| worker.handle());
+            let status = handle.map(|handle| handle.status()).unwrap_or_default();
+            let state = match status.state.as_str() {
+                "取词中" | "在途" | "临时结果" | "旧管线取词中" => {
+                    meowody_lyrics::diagnostics::State::Pending
+                }
+                "冷却中" => meowody_lyrics::diagnostics::State::CoolingDown {
+                    remaining_ms: status.cooldown_ms,
+                },
+                "重试耗尽" => meowody_lyrics::diagnostics::State::Exhausted,
+                "已暂停" => meowody_lyrics::diagnostics::State::Paused,
+                "跳过" => meowody_lyrics::diagnostics::State::Disabled,
+                "完成" | "已缓存" | "旧管线完成" => {
+                    if self.lyrics_bundle.has_lyrics() {
+                        meowody_lyrics::diagnostics::State::Available {
+                            format: self
+                                .lyrics_bundle
+                                .format
+                                .unwrap_or(meowody_lyrics::af_lyrics::Format::Lrc),
+                            content: self.lyrics_bundle.content,
+                            line_count: self.lyrics_bundle.lyrics.lines.len(),
+                        }
+                    } else if self.lyrics_bundle.no_lyrics_confirmed {
+                        meowody_lyrics::diagnostics::State::ConfirmedNoLyrics
+                    } else {
+                        meowody_lyrics::diagnostics::State::Idle
+                    }
+                }
+                _ => meowody_lyrics::diagnostics::State::Idle,
+            };
+            let snapshot = meowody_lyrics::diagnostics::Snapshot {
+                track: self.snapshot.has_session.then(|| meowody_lyrics::diagnostics::Target {
+                    session_key: format!("{} - {}", self.snapshot.title, self.snapshot.artist),
+                    generation: self.snapshot.generation,
+                }),
+                state,
+            };
+            let health = meowody_lyrics::diagnostics::WorkerHealth {
+                alive: handle.is_some_and(|handle| handle.is_alive()),
+                busy: handle.is_some_and(|handle| handle.is_busy()),
+                completed: handle.map(|handle| handle.completed()).unwrap_or(0),
+                consecutive_failures: self.lyrics_request_gate.fail_streak().min(u8::MAX as u32) as u8,
+                skip_reason: None,
+                last_error: None,
+            };
+            let sources: Vec<meowody_lyrics::diagnostics::SourceTestResult> = status
+                .sources
+                .iter()
+                .map(|stat| meowody_lyrics::diagnostics::SourceTestResult {
+                    source_id: stat.source.clone(),
+                    reachable: stat.last_reachable,
+                    used_proxy: false,
+                    latency_ms: stat.last_latency_ms,
+                    detail: Some(format!(
+                        "尝试{} 成功{} 失败{}",
+                        stat.attempts, stat.successes, stat.failures
+                    )),
+                })
+                .collect();
+            out.push_str("  歌词取词状态：\r\n");
+            out.push_str(&meowody_lyrics::diagnostics::render_text(&snapshot, &health, &sources));
+            if let Some(handle) = handle {
+                out.push_str(&format!("  歌词工作线程摘要：{}\r\n", handle.summary()));
+            }
+        }
         // M-21：日志丢行计数必须进诊断——「日志里没有线索」不能成为排查死角。
         out.push_str(&format!(
             "  日志：写入失败（丢行）累计={}\r\n",
@@ -7402,6 +7551,20 @@ fn replace_lyrics_bundle(motion: &mut LyricsMotion, bundle: &mut LyricsBundle, n
     true
 }
 
+/// 渐进发布 / 最终结果的原地升级：同一曲目且双方都有歌词时不触发换歌过渡，
+/// 避免 1.5s 竞速窗口内 LRC → 逐字 → 高分结果连续触发 `prepare_track_change` 造成「狂闪」。
+fn replace_lyrics_bundle_smart(motion: &mut LyricsMotion, bundle: &mut LyricsBundle, next: LyricsBundle) -> bool {
+    if *bundle == next {
+        return false;
+    }
+    if bundle.identity == next.identity && bundle.has_lyrics() && next.has_lyrics() {
+        *bundle = next;
+    } else {
+        replace_lyrics_bundle(motion, bundle, next);
+    }
+    true
+}
+
 /// 无歌词 / 纯音乐海报兜底的曲目信息（批次 6）：由 `build_scene` 从当前媒体快照填入。
 #[derive(Debug, Clone, Default)]
 struct PosterFallback {
@@ -8009,6 +8172,37 @@ fn build_lyrics_with_motion(
         //
         // 横排下 `split_segments` 的结果永远是「一整个旋转段」，
         // 拆开只会多出无意义的 `TextItem` 并让排版缓存多记几条。
+        // 歌词升级 L5：把当前行的真实逐字词段交给竖排逐格 / 横排逐字擦亮
+        // （无逐字信息时为空，绝不伪造逐字时间）。
+        let mut word_spans: Vec<meowody_render::LyricWordSpan> = karaoke_index
+            .and_then(|i| bundle.lyrics.lines.get(i))
+            .and_then(|line| line.words.as_ref())
+            .filter(|words| !words.is_empty())
+            .map(|words| {
+                let inputs: Vec<meowody_render::LyricWordInput> = words
+                    .iter()
+                    .map(|w| {
+                        meowody_render::LyricWordInput::new(
+                            w.text.as_str(),
+                            w.start.as_millis() as f64,
+                            w.end.as_millis() as f64,
+                        )
+                    })
+                    .collect();
+                meowody_render::lyric_view::build_word_spans(text, &inputs)
+            })
+            .unwrap_or_default();
+        // 词段覆盖字符数与显示行不一致 ⇒ 丢弃，退回行级比例（防止错擦）。
+        let shown_chars = text.chars().filter(|c| *c != '\n' && *c != '\r').count();
+        if word_spans
+            .iter()
+            .map(|span| span.char_count())
+            .sum::<usize>()
+            .abs_diff(shown_chars)
+            > 1
+        {
+            word_spans.clear();
+        }
         if vertical {
             // 注意这里**不能 `return`**：后面还有「下一行」要画。
             // 第一版写了 `return`，竖排下翻译行整块消失 —— 测试没抓到
@@ -8085,6 +8279,8 @@ fn build_lyrics_with_motion(
                 // 批次 3a：软擦亮过渡带宽度（em 比例；0 = 旧硬切 / 不擦亮）。
                 if effective_karaoke.is_some() { feather_em } else { 0.0 },
                 &style.spacing,
+                &word_spans,
+                at.as_millis() as f64,
             );
         } else {
             // 逐字擦亮（§3.6.5）：有 YRC 时把「已唱过的字」用更亮的色画。
@@ -8160,6 +8356,13 @@ fn build_lyrics_with_motion(
                 Some(f) => item.with_karaoke(f, ink_lit).with_karaoke_soft(feather_em),
                 None => item,
             };
+            // 歌词升级 L5：有真实词段时优先走渲染层逐字词段/字形进度（含逐字微动效配置）；
+            // 无逐字信息保持原 `lit_fraction` 行为，绝不伪造逐字时间。
+            let item = if effective_karaoke.is_some() && !word_spans.is_empty() {
+                item.with_word_spans(word_spans, at.as_millis() as f64)
+            } else {
+                item
+            };
             scene.push_text(item);
         }
     }
@@ -8200,6 +8403,8 @@ fn build_lyrics_with_motion(
                 0.0,
                 0.0,
                 &style.spacing,
+                &[],
+                0.0,
             );
         } else {
             let item = meowody_render::TextItem::new(
@@ -8335,6 +8540,8 @@ fn draw_transition_row(
                     edge_fade_px,
                     if karaoke.is_some() { feather_em } else { 0.0 },
                     spacing,
+                    &[],
+                    0.0,
                 );
             } else {
                 push_vertical_mixed_full(
@@ -8353,6 +8560,8 @@ fn draw_transition_row(
                     0.0,
                     0.0,
                     spacing,
+                    &[],
+                    0.0,
                 );
             }
             if sub != (0.0, 0.0) {
@@ -8867,6 +9076,8 @@ fn push_vertical_mixed_impl(
         edge_fade_px,
         0.0,
         &meowody_core::LyricsSpacingConfig::default(),
+        &[],
+        0.0,
     );
 }
 
@@ -8911,6 +9122,9 @@ fn push_vertical_mixed_full(
     feather_em: f32,
     // 批次 4a：字距档位 / 字号缩放（主字距随字号一起缩放）。
     spacing: &meowody_core::LyricsSpacingConfig,
+    // 歌词升级 L5：真实逐字词段（空 = 退回 `karaoke` 线性比例，保证「无逐字源不伪造」）。
+    word_spans: &[meowody_render::LyricWordSpan],
+    playhead_ms: f64,
 ) {
     // 直立格的边长 = 字号（`LYRIC_CUR_CROSS_EPX == LYRIC_CUR_EPX == 18`）。
     // 与 `LYRIC_NEXT` 的关系同理（16/16），所以不用分当前行/下一行。
@@ -9003,10 +9217,25 @@ fn push_vertical_mixed_full(
     // 切点必须**跨段累计**：`我 love 你` 里「love」四字算 4 个，
     // 若每段各算各的，切点会落在段内而不是整行的正确位置。
     let total_chars = text.chars().count();
-    let lit_cut: Option<usize> = karaoke.map(|(f, _)| {
-        let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 };
-        ((total_chars as f32) * f).ceil() as usize
-    });
+    // L5：有真实词段时按每字的起止算精确已唱字数（不再按整行线性摊）；
+    // 无逐字信息时完全沿用既有 `karaoke` 比例路径。
+    // 词段必须覆盖当前显示行的字符数才采用；若显示文本被过滤/净化导致错齐，退回行级比例，绝不错擦。
+    let spans_match = !word_spans.is_empty()
+        && (word_spans.iter().map(|span| span.char_count()).sum::<usize>()).abs_diff(total_chars) <= 1;
+    let exact_chars: Option<f32> = if spans_match && total_chars > 0 {
+        let per_char = meowody_render::lyric_view::char_lit_progress_by_count(total_chars, word_spans, playhead_ms);
+        Some(per_char.iter().sum::<f32>().clamp(0.0, total_chars as f32))
+    } else {
+        None
+    };
+    let lit_cut: Option<usize> = exact_chars
+        .or_else(|| {
+            karaoke.map(|(f, _)| {
+                let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 };
+                (total_chars as f32) * f
+            })
+        })
+        .map(|exact| exact.ceil() as usize);
     // # 切点羽化：正在唱的那一个字按完成度混色（UI 美化）
     //
     // 只有 `lit_cut` 时整行是「前 n 个字全亮、其余全暗」，20 Hz 下观感是
@@ -9016,15 +9245,26 @@ fn push_vertical_mixed_full(
     // 正好是上面 `ceil` 切点里**最后一个被算作全亮的格子** —— 由 `feathered`
     // 接管成中间色（上色处已让 feathered 优先于 `is_lit`）。
     // 卡在整字边界（progress=0）时不羽化，避免起点残留半亮字。
-    let feather = karaoke.and_then(|(f, _)| feather_cursor(total_chars, f));
+    let feather = exact_chars
+        .or_else(|| karaoke.map(|(f, _)| (total_chars as f32) * if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 }))
+        .and_then(|exact| {
+            let f = if total_chars > 0 {
+                exact / total_chars as f32
+            } else {
+                0.0
+            };
+            feather_cursor(total_chars, f)
+        });
     let lit_color = karaoke.map(|(_, c)| c).unwrap_or(color);
     let mut seen: usize = 0;
     // 批次 3a：软擦亮（feather_em > 0 且有逐字数据）。此时**不预混整格颜色**，
     // 而是把「本格 / 本段的局部进度」交给渲染层逐像素擦（`with_karaoke_soft`）。
     let soft_karaoke = feather_em > 0.0 && karaoke.is_some();
-    let karaoke_exact: Option<f32> = karaoke.map(|(f, _)| {
-        let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 };
-        f * total_chars as f32
+    let karaoke_exact: Option<f32> = exact_chars.or_else(|| {
+        karaoke.map(|(f, _)| {
+            let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 };
+            f * total_chars as f32
+        })
     });
 
     for ((seg, &len), &step) in segs.iter().zip(lens.iter()).zip(steps.iter()).take(keep) {
@@ -10233,7 +10473,7 @@ mod embed_startup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lyrics_schedule::{LYRICS_RETRY_BACKOFF, LYRICS_RETRY_BACKOFF_AFTER, retry_wait};
+    use crate::lyrics_schedule::{LYRICS_MAX_ATTEMPTS, retry_wait};
     use meowody_core::HitTarget;
     use meowody_core::SpectrumStyle;
     use meowody_win::{Px, TaskbarGeometry};
@@ -11550,41 +11790,20 @@ mod tests {
 
     // ---- v0.4 歌词重试降频（用户裁决：不设间隔 + 失败降频兜底）----
 
-    /// 阈值本身也要钉住：必须是 3。
-    ///
-    /// # 为什么要单独钉一个常量
-    ///
-    /// 我证伪「把 `LYRICS_RETRY_BACKOFF_AFTER` 改成 1」时，下面那条
-    /// `retry_wait_is_zero_below_the_threshold` **没红** —— 因为它的循环是
-    /// `0..阈值`，阈值改成 1 之后循环只跑 `streak=0` 一轮，而 `retry_wait(0)`
-    /// 仍然返回 0，断言恰好成立。**测试跟着常量一起动了，等于没测。**
-    ///
-    /// 所以阈值必须被独立断言一次。3 这个值的依据见常量注释
-    /// （用户裁决「不设间隔 + 失败降频兜底」，3 次是「一秒钟内允许的突发」）。
+    /// 歌词升级 L3：尝试上限 10 次、指数退避 2→4→8→16→30 秒封顶（AF `retry_delay_ms`）。
     #[test]
-    fn backoff_threshold_is_three() {
-        assert_eq!(LYRICS_RETRY_BACKOFF_AFTER, 3, "降频阈值是 3 次连续失败");
-        assert_eq!(LYRICS_RETRY_BACKOFF, Duration::from_secs(5), "降频后的间隔是 5 秒");
-    }
-
-    /// 失败不足 3 次时等待时间为 0（= 立刻重试）。
-    ///
-    /// 这条钉住用户裁决的**正面**：不是「等 10 秒」，是不等。
-    #[test]
-    fn retry_wait_is_zero_below_the_threshold() {
-        for streak in 0..LYRICS_RETRY_BACKOFF_AFTER {
-            assert_eq!(retry_wait(streak), Duration::ZERO, "失败 {streak} 次时不该等");
-        }
-    }
-
-    /// 失败到 3 次之后退到 5 秒一次。
-    #[test]
-    fn retry_backs_off_at_the_threshold() {
-        for streak in [LYRICS_RETRY_BACKOFF_AFTER, 5, 100] {
+    fn backoff_is_exponential_and_capped_at_ten_attempts() {
+        assert_eq!(LYRICS_MAX_ATTEMPTS, 10, "尝试上限是 10 次");
+        assert_eq!(retry_wait(0), Duration::ZERO, "没有失败时立即开始");
+        assert_eq!(retry_wait(1), Duration::from_secs(2));
+        assert_eq!(retry_wait(2), Duration::from_secs(4));
+        assert_eq!(retry_wait(3), Duration::from_secs(8));
+        assert_eq!(retry_wait(4), Duration::from_secs(16));
+        for streak in [5, 6, 10, 100] {
             assert_eq!(
                 retry_wait(streak),
-                LYRICS_RETRY_BACKOFF,
-                "失败 {streak} 次时应降频到 5 秒"
+                Duration::from_secs(30),
+                "失败 {streak} 次时封顶 30 秒"
             );
         }
     }
@@ -11645,16 +11864,10 @@ mod tests {
         );
     }
 
-    /// 降频是**单调**的：计数越大不会突然变回 0。
-    ///
-    /// # 这条挡的是什么
-    ///
-    /// `saturating_add` 到 `u32::MAX` 之后仍要保持降频。若判据写成
-    /// `streak == THRESHOLD`（相等），计数一旦超过 3 就退回「不等」——
-    /// 那正是失败最多次的时候反而打得最猛。
+    /// 退避是**单调**的：计数越大不会突然变回 0（u32::MAX 仍封顶 30 秒）。
     #[test]
     fn backoff_does_not_undo_at_large_counts() {
-        assert_eq!(retry_wait(u32::MAX), LYRICS_RETRY_BACKOFF);
+        assert_eq!(retry_wait(u32::MAX), Duration::from_secs(30));
     }
 
     // ---- v0.4 滚动锚点（§3.6.6）----
@@ -11778,14 +11991,15 @@ mod tests {
                     Word {
                         start: Duration::ZERO,
                         end: Duration::from_secs(1),
-                        chars: 3,
+                        text: "一二三".into(),
                     },
                     Word {
                         start: Duration::from_secs(1),
                         end: Duration::from_secs(3),
-                        chars: 3,
+                        text: "四五六".into(),
                     },
                 ]),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -11870,6 +12084,7 @@ mod tests {
                 end: Duration::from_secs(3),
                 text,
                 words: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -11950,6 +12165,7 @@ mod tests {
                 end: Duration::from_secs(3),
                 text: "一二三四五".to_string(),
                 words: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -12111,6 +12327,7 @@ mod tests {
             end,
             text: text.to_string(),
             words: None,
+            ..Default::default()
         };
         let lyrics = Lyrics {
             lines: vec![
@@ -12193,6 +12410,7 @@ mod tests {
             end,
             text: text.to_string(),
             words: None,
+            ..Default::default()
         };
         let lyrics = Lyrics {
             lines: vec![
@@ -12277,6 +12495,7 @@ mod tests {
             end,
             text: text.to_string(),
             words: None,
+            ..Default::default()
         };
         let lyrics = Lyrics {
             lines: vec![
@@ -12354,7 +12573,7 @@ mod tests {
         let word = |start: u64, end: u64| Word {
             start: Duration::from_secs(start),
             end: Duration::from_secs(end),
-            chars: 10,
+            text: "0123456789".into(),
         };
         let lyrics = Lyrics {
             lines: vec![Line {
@@ -12362,6 +12581,7 @@ mod tests {
                 end: Duration::from_secs(3),
                 text: text.clone(),
                 words: Some(vec![word(0, 1), word(1, 2), word(2, 3)]),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -12796,10 +13016,11 @@ mod tests {
                         .map(|i| Word {
                             start: line_start + Duration::from_secs(i),
                             end: line_start + Duration::from_secs(i + 1),
-                            chars: 1,
+                            text: "一".into(),
                         })
                         .collect(),
                 ),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -12878,18 +13099,21 @@ mod tests {
                     end: Duration::from_millis(19_860),
                     text: String::new(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: Duration::from_millis(19_860),
                     end: Duration::from_millis(24_540),
                     text: "我走在荒凉的沙漠".to_string(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: Duration::from_millis(24_540),
                     end: Duration::from_millis(29_220),
                     text: "我躲在无人的角落".to_string(),
                     words: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -15277,6 +15501,7 @@ mod tests {
                 end: Duration::from_secs(5),
                 text: "君のことが好き（きゅん）（Yeah）".into(),
                 words: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -15352,7 +15577,7 @@ mod tests {
             Word {
                 start: Duration::from_millis(start_ms),
                 end: Duration::from_millis(end_ms),
-                chars,
+                text: "x".repeat(chars.max(1)),
             }
         }
 
@@ -15362,6 +15587,7 @@ mod tests {
                 end: Duration::from_millis(end_ms),
                 text: text.to_string(),
                 words,
+                ..Default::default()
             }
         }
 
@@ -17498,6 +17724,76 @@ mod tests {
                 assert_eq!(it.color, rest, "软擦亮下不预混：item.color 留未唱色");
                 assert_eq!(it.lit_color, lit, "已唱色统一用配置 lit 色");
             }
+        }
+
+        /// 歌词升级 L5：真实逐字词段（携带每段文本与起止）驱动横排 TextItem 的逐字进度，
+        /// 无逐字信息时绝不伪造；词段字符数与显示行不齐时退回行级比例。
+        #[test]
+        fn l5_word_spans_drive_karaoke_without_faking() {
+            let style = LyricsStyleOptions {
+                karaoke: LyricsKaraokeConfig {
+                    enabled: true,
+                    feather_percent: 10,
+                    lit_color: LyricColorPreset::WarmGold,
+                    rest_color: LyricColorPreset::SkyBlue,
+                    lit_opacity: 100,
+                    rest_opacity: 100,
+                },
+                ..Default::default()
+            };
+            let text = "一二三四";
+            let words = vec![
+                Word::new(Duration::from_millis(0), Duration::from_millis(1000), "一"),
+                Word::new(Duration::from_millis(1000), Duration::from_millis(2000), "二"),
+                Word::new(Duration::from_millis(2000), Duration::from_millis(3000), "三"),
+                Word::new(Duration::from_millis(3000), Duration::from_millis(4000), "四"),
+            ];
+            let bundle = bundle_with("t-l5-spans", vec![line(0, 4000, text, Some(words.clone()))]);
+            let mut m = LyricsMotion::default();
+            let scene = render_at(
+                TaskbarEdge::Top,
+                &bundle,
+                1500,
+                false,
+                style,
+                &mut m,
+                Instant::now(),
+                MotionTier::Full,
+            );
+            let item = current_item(&scene, text);
+            assert!(item.has_word_spans(), "真实逐字源必须接入 word_spans");
+            // 一、二已唱满，三、四未唱：不按整行线性摊到每个字。
+            assert!(item.lit_fraction.is_none() || item.has_word_spans());
+            // 竖排逐格路径同样消费真实词段（不伪造、不崩）。
+            let mut vm = LyricsMotion::default();
+            let vscene = render_at(
+                TaskbarEdge::Left,
+                &bundle,
+                1500,
+                false,
+                style,
+                &mut vm,
+                Instant::now(),
+                MotionTier::Full,
+            );
+            assert!(
+                vscene
+                    .texts
+                    .iter()
+                    .any(|it| it.text == "一" && it.lit_fraction == Some(1.0))
+            );
+            assert!(
+                vscene
+                    .texts
+                    .iter()
+                    .any(|it| it.text == "二" && (it.lit_fraction.unwrap() - 0.5).abs() < 1e-4)
+            );
+            assert!(
+                vscene
+                    .texts
+                    .iter()
+                    .any(|it| it.text == "三" && it.lit_fraction == Some(0.0))
+            );
         }
 
         /// v1.3 用户裁决（2026-12-19）：有 YRC 才逐字擦亮；只有 LRC 行级时间

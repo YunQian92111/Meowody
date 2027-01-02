@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// 歌词升级 L4：词表扩展、头尾信息行推断与版权/瞬态判定复用/改编自 af-desktop/AF-Desktop
+// commit 4551aff 的 crates/af-lyrics/src/content.rs（GPL-3.0-only）；既有 40 词表、50% 署名保护
+// 与逐行诊断报告保留。
 //! 歌词文本行的识别与过滤（批次 1）。
 //!
 //! 全部是**纯函数**：不访问网络、不依赖 UI、不猜时间。输入是去掉了时间戳的
@@ -21,7 +24,19 @@
 //!
 //! 若可识别署名超过**非空行数**的一半，**整首不删署名**（`ratio_protected`）；
 //! 恰好一半仍过滤（间奏空行不计入分母）。这是边界口径，测试钉死。
+//!
+//! # 与 AF `content.rs` 词表的关系（L4）
+//!
+//! 除本文件既有的中文署名表 / 缩写 / 英文短语外，还复用
+//! [`crate::af_lyrics::content`] 的信息行（170+ 中英词）、版权声明、腾讯翻译权、
+//! `Lyrics:` 等署名标记与瞬态/占位词表；命中原因在 [`LineDecisionKind`] 里区分
+//! （`FilteredCredit` / `FilteredInfoLine` / `FilteredCopyright` / `FilteredTransient`）。
+//! 头尾连续信息行推断来自 AF 的 `check_info_lines`，但只对与当前元数据标题/歌手
+//! 沾边的非信息行生效，避免把短歌首句正文误当标题删掉。
 
+use crate::af_lyrics::content::{
+    InfoLineKind, infer_info_lines, info_line_kind, info_line_starts_strong, is_placeholder_marker, is_transient_marker,
+};
 use crate::lrc::{Line, Lyrics};
 
 /// 短行「包含判定」的最大字符数（AF 的 `MaximumContainedMarkerLength = 24`）。
@@ -96,6 +111,12 @@ const PLACEHOLDER_MARKERS: &[&str] = &[
     "instrumental",
 ];
 
+/// 瞬态提示标记（歌词加载中/歌词制作中）：单独给出 `FilteredTransient` 原因。
+///
+/// 它们仍留在 [`PLACEHOLDER_MARKERS`] 里，保证 `is_placeholder_line` 的既有口径不变；
+/// 判定顺序上瞬态先于占位，所以诊断里看到的是更具体的原因。
+const TRANSIENT_MARKERS: &[&str] = &["歌词加载中", "歌詞載入中", "歌词制作中", "歌詞製作中"];
+
 /// 过滤选项（由配置 + 请求元数据构造）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineFilterOptions {
@@ -151,6 +172,12 @@ pub enum LineDecisionKind {
     FilteredHeader,
     /// 过滤：署名。
     FilteredCredit,
+    /// 过滤：AF 词表命中的信息行（制作人员/录音/演奏/致谢等）。
+    FilteredInfoLine,
+    /// 过滤：版权声明（未经许可不得使用、腾讯享有翻译权等）。
+    FilteredCopyright,
+    /// 过滤：瞬态提示（歌词加载中 / 歌词制作中）。
+    FilteredTransient,
     /// 过滤：占位文本。
     FilteredPlaceholder,
 }
@@ -172,6 +199,9 @@ impl LineDecisionKind {
             Self::KeptByRatioProtection => "保留:署名保护",
             Self::FilteredHeader => "过滤:标题头",
             Self::FilteredCredit => "过滤:署名",
+            Self::FilteredInfoLine => "过滤:信息行",
+            Self::FilteredCopyright => "过滤:版权声明",
+            Self::FilteredTransient => "过滤:瞬态提示",
             Self::FilteredPlaceholder => "过滤:占位",
         }
     }
@@ -209,6 +239,12 @@ pub struct LineFilterReport {
     pub decisions: Vec<LineDecision>,
     /// 被过滤的署名行数。
     pub filtered_credits: usize,
+    /// 被过滤的信息行数（AF 词表命中的制作/演奏/致谢等信息行）。
+    pub filtered_info_lines: usize,
+    /// 被过滤的版权声明行数。
+    pub filtered_copyrights: usize,
+    /// 被过滤的瞬态提示行数。
+    pub filtered_transients: usize,
     /// 被过滤的占位行数。
     pub filtered_placeholders: usize,
     /// 被过滤的「歌名 - 歌手」信息头行数。
@@ -221,7 +257,12 @@ impl LineFilterReport {
     /// 是否真的删掉了任何行。
     #[cfg(test)]
     pub fn removed_any(&self) -> bool {
-        self.filtered_credits > 0 || self.filtered_placeholders > 0 || self.filtered_headers > 0
+        self.filtered_credits > 0
+            || self.filtered_info_lines > 0
+            || self.filtered_copyrights > 0
+            || self.filtered_transients > 0
+            || self.filtered_placeholders > 0
+            || self.filtered_headers > 0
     }
 }
 
@@ -356,9 +397,8 @@ pub fn is_credit_line(text: &str) -> bool {
     is_credit_line_with_artist(text, None)
 }
 
-/// 是否是署名行；`artist` 非空时，对「行内出现歌手名、关键词不在行首」的
-/// 弱匹配收紧（避免把带歌手名的歌词行误删）。
-pub fn is_credit_line_with_artist(text: &str, artist: Option<&str>) -> bool {
+/// 既有的 40 词表 + 缩写 + 英文短语署名匹配。
+fn meowody_credit_match(text: &str, artist: Option<&str>) -> bool {
     let trimmed = trim_wrapping_brackets(text);
     if trimmed.is_empty() {
         return false;
@@ -384,6 +424,71 @@ pub fn is_credit_line_with_artist(text: &str, artist: Option<&str>) -> bool {
         }
     }
     true
+}
+
+/// 元数据标题/歌手转成可选项（空白串视作没有）。
+fn meta_title(title: &str) -> Option<&str> {
+    let t = title.trim();
+    (!t.is_empty()).then_some(t)
+}
+
+fn meta_artist(artist: &str) -> Option<&str> {
+    let a = artist.trim();
+    (!a.is_empty()).then_some(a)
+}
+
+/// 用 AF `content.rs` 的信息行词表判定并给出原因，同时沿用 Meowody 的歌手名防误删：
+///
+/// - 版权/翻译权声明直接命中（不属于歌手署名弱匹配）；
+/// - 其余信息行若行内出现当前歌手名、且不是行首强匹配（`翻译：张三`），保守保留。
+fn af_info_match(text: &str, title: &str, artist: &str) -> Option<InfoLineKind> {
+    let kind = info_line_kind(text, meta_title(title), meta_artist(artist))?;
+    if matches!(kind, InfoLineKind::Copyright | InfoLineKind::TencentClaim) {
+        return Some(kind);
+    }
+    if let Some(a) = meta_artist(artist) {
+        let lower = text.to_lowercase();
+        if !info_line_starts_strong(text) && lower.contains(&a.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(kind)
+}
+
+/// 头尾位置推断只对「与当前元数据标题/歌手沾边」的非信息行生效。
+///
+/// AF 的开头成对规则会把「任意首行 + 紧随其后的信息行」整体当成标题/署名区；
+/// 短歌里例如「第一句 / 吉他 : 张泽平」首句是正文，不能被连坐误删。
+fn inferred_matches_metadata(text: &str, title: &str, artist: &str) -> bool {
+    let lower = text.to_lowercase();
+    let title = title.trim().to_lowercase();
+    if !title.is_empty() && lower.contains(&title) {
+        return true;
+    }
+    let artist = artist.trim().to_lowercase();
+    if artist.is_empty() {
+        return false;
+    }
+    if lower.contains(&artist) {
+        return true;
+    }
+    artist
+        .split(['/', '&', ',', '，', '、', ';', '；'])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .any(|token| lower.contains(token))
+}
+
+/// 是否是署名/信息行；`artist` 非空时，对「行内出现歌手名、关键词不在行首」的
+/// 弱匹配收紧（避免把带歌手名的歌词行误删）。
+///
+/// 判定先走 Meowody 既有词表，再复用 AF `content.rs` 的信息行/版权词表
+/// （`℗ : ...`、`Lyrics: ...`、`腾讯享有翻译权`、`未经许可不得使用...` 等）。
+pub fn is_credit_line_with_artist(text: &str, artist: Option<&str>) -> bool {
+    if meowody_credit_match(text, artist) {
+        return true;
+    }
+    af_info_match(text, "", artist.unwrap_or("")).is_some()
 }
 
 /// 信息头行里「歌名」与「歌手」之间的分隔符。
@@ -448,10 +553,33 @@ pub fn is_instrumental_prompt(text: &str) -> bool {
             | "纯音乐, 请欣赏"
             | "纯音乐,请欣赏"
             | "纯音乐请欣赏"
+            | "純音樂，請欣賞"
             | "此歌曲为没有填词的纯音乐，请您欣赏"
             | "此歌曲为没有填词的纯音乐, 请您欣赏"
             | "此歌曲为没有填词的纯音乐"
+            | "此歌曲為沒有填詞的純音樂"
     )
+}
+
+/// 是否是应过滤的瞬态提示行（歌词加载中/歌词制作中）。
+///
+/// 复用 AF `content.rs` 的归一化与标记（去空白/括号/小写、≤24 字包含判定），
+/// 并保留 Meowody 既有的繁体「歌詞製作中」等写法。
+pub fn is_transient_line(text: &str) -> bool {
+    let trimmed = trim_wrapping_brackets(text);
+    if trimmed.is_empty() || is_instrumental_prompt(trimmed) {
+        return false;
+    }
+    if is_transient_marker(trimmed) {
+        return true;
+    }
+    let chars = trimmed.chars().count();
+    if chars <= SHORT_LINE_MAX_CHARS {
+        return TRANSIENT_MARKERS.iter().any(|marker| trimmed.contains(marker));
+    }
+    TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| trimmed == *marker || trimmed.trim_end_matches(['。', '.', '!', '！']).trim() == *marker)
 }
 
 /// 是否是应过滤的占位文本。
@@ -472,25 +600,35 @@ pub fn is_placeholder_line(text: &str) -> bool {
                 return true;
             }
         }
-        return false;
+        // AF content.rs 的占位词表（该歌曲暂无歌词 / nolyrics / lyricsunavailable 等）。
+        return is_placeholder_marker(trimmed);
     }
     PLACEHOLDER_MARKERS
         .iter()
         .any(|m| lower == *m || trimmed == *m || trimmed.trim_end_matches(['。', '.', '!', '！']).trim() == *m)
+        || is_placeholder_marker(trimmed)
 }
 
-/// 判断这一行会被归为什么（不考虑比例保护；用于单元测试与诊断）。
+/// 不考虑比例保护、也不考虑头尾位置推断时，单行按词表得到的结论。
 #[cfg(test)]
-pub fn classify_line(text: &str, options: &LineFilterOptions) -> LineDecisionKind {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return LineDecisionKind::Kept;
-    }
+fn direct_line_kind(text: &str, options: &LineFilterOptions) -> LineDecisionKind {
     if options.filter_credits && is_metadata_header_line(text, &options.title, &options.artist) {
         return LineDecisionKind::FilteredHeader;
     }
-    if options.filter_credits && is_credit_line_with_artist(text, Some(&options.artist)) {
-        return LineDecisionKind::FilteredCredit;
+    if options.filter_credits {
+        if meowody_credit_match(text, Some(&options.artist)) {
+            return LineDecisionKind::FilteredCredit;
+        }
+        if let Some(kind) = af_info_match(text, &options.title, &options.artist) {
+            return match kind {
+                InfoLineKind::CreditBy => LineDecisionKind::FilteredCredit,
+                InfoLineKind::Keyword => LineDecisionKind::FilteredInfoLine,
+                InfoLineKind::Copyright | InfoLineKind::TencentClaim => LineDecisionKind::FilteredCopyright,
+            };
+        }
+    }
+    if options.filter_placeholders && is_transient_line(text) {
+        return LineDecisionKind::FilteredTransient;
     }
     if options.filter_placeholders && is_placeholder_line(text) {
         return LineDecisionKind::FilteredPlaceholder;
@@ -501,19 +639,40 @@ pub fn classify_line(text: &str, options: &LineFilterOptions) -> LineDecisionKin
     LineDecisionKind::Kept
 }
 
+/// 判断这一行会被归为什么（不考虑比例保护；用于单元测试与诊断）。
+#[cfg(test)]
+pub fn classify_line(text: &str, options: &LineFilterOptions) -> LineDecisionKind {
+    if text.trim().is_empty() {
+        return LineDecisionKind::Kept;
+    }
+    direct_line_kind(text, options)
+}
+
 /// 对整首歌词执行行过滤，返回逐行诊断报告。
 ///
 /// 读过 [`LineFilterReport::decisions`] 后，调用方能知道**被删掉的每一行是什么**。
 pub fn apply_line_filters(lyrics: &mut Lyrics, options: &LineFilterOptions) -> LineFilterReport {
     let before = lyrics.lines.len();
-    let credit_flags: Vec<bool> = if options.filter_credits {
+    // 每行的直接署名/信息行原因（不含头尾位置推断）。
+    let (credit_flags, af_flags): (Vec<bool>, Vec<Option<InfoLineKind>>) = if options.filter_credits {
         lyrics
             .lines
             .iter()
-            .map(|l| is_credit_line_with_artist(&l.text, Some(&options.artist)))
-            .collect()
+            .map(|l| {
+                if l.is_blank() {
+                    return (false, None);
+                }
+                let meowody = meowody_credit_match(&l.text, Some(&options.artist));
+                let af = if meowody {
+                    None
+                } else {
+                    af_info_match(&l.text, &options.title, &options.artist)
+                };
+                (meowody, af)
+            })
+            .unzip()
     } else {
-        vec![false; before]
+        (vec![false; before], vec![None; before])
     };
     let header_flags: Vec<bool> = if options.filter_credits {
         lyrics
@@ -524,7 +683,26 @@ pub fn apply_line_filters(lyrics: &mut Lyrics, options: &LineFilterOptions) -> L
     } else {
         vec![false; before]
     };
-    let credit_count = credit_flags.iter().filter(|x| **x).count();
+    // 头尾连续信息行推断：复用 AF content.rs 的 check_info_lines（与 AF 解析同源）。
+    let inferred_flags: Vec<bool> = if options.filter_credits {
+        let texts: Vec<&str> = lyrics.lines.iter().map(|l| l.text.as_str()).collect();
+        infer_info_lines(&texts, meta_title(&options.title), meta_artist(&options.artist))
+    } else {
+        vec![false; before]
+    };
+    // 「署名类」= 既有署名 + AF 信息行/版权声明 + 头尾推断出的信息行（空行与标题头不计）。
+    let credit_like: Vec<bool> = (0..before)
+        .map(|i| {
+            options.filter_credits
+                && !lyrics.lines[i].is_blank()
+                && !header_flags[i]
+                && (credit_flags[i]
+                    || af_flags[i].is_some()
+                    || inferred_flags[i]
+                        && inferred_matches_metadata(&lyrics.lines[i].text, &options.title, &options.artist))
+        })
+        .collect();
+    let credit_count = credit_like.iter().filter(|x| **x).count();
     // 「署名超过一半 ⇒ 整首不过滤」。分母只数**非空行**：空行是间奏占位，
     // 绝不能拿来稀释署名比例（3 署名 + 3 空行若按 6 行算，会把署名全删光只剩空行）。
     // 用整数判断避免浮点边界：4 行 2 署名（恰好一半）⇒ 4 > 4 为假 ⇒ 过滤；
@@ -537,24 +715,37 @@ pub fn apply_line_filters(lyrics: &mut Lyrics, options: &LineFilterOptions) -> L
         ..Default::default()
     };
     let mut kept: Vec<Line> = Vec::with_capacity(before);
-    for (line, (is_credit, is_header)) in lyrics
-        .lines
-        .iter()
-        .cloned()
-        .zip(credit_flags.into_iter().zip(header_flags))
-    {
+    for (index, line) in lyrics.lines.iter().cloned().enumerate() {
         let (kind, keep) = if line.is_blank() {
             (LineDecisionKind::Kept, true)
-        } else if is_header {
+        } else if header_flags[index] {
             report.filtered_headers += 1;
             (LineDecisionKind::FilteredHeader, false)
-        } else if options.filter_credits && is_credit {
+        } else if credit_like[index] {
             if ratio_protected {
                 (LineDecisionKind::KeptByRatioProtection, true)
             } else {
-                report.filtered_credits += 1;
-                (LineDecisionKind::FilteredCredit, false)
+                let kind = if credit_flags[index] {
+                    LineDecisionKind::FilteredCredit
+                } else {
+                    match af_flags[index] {
+                        Some(InfoLineKind::CreditBy) => LineDecisionKind::FilteredCredit,
+                        Some(InfoLineKind::Copyright | InfoLineKind::TencentClaim) => {
+                            LineDecisionKind::FilteredCopyright
+                        }
+                        Some(InfoLineKind::Keyword) | None => LineDecisionKind::FilteredInfoLine,
+                    }
+                };
+                match kind {
+                    LineDecisionKind::FilteredCredit => report.filtered_credits += 1,
+                    LineDecisionKind::FilteredCopyright => report.filtered_copyrights += 1,
+                    _ => report.filtered_info_lines += 1,
+                }
+                (kind, false)
             }
+        } else if options.filter_placeholders && is_transient_line(&line.text) {
+            report.filtered_transients += 1;
+            (LineDecisionKind::FilteredTransient, false)
         } else if options.filter_placeholders && is_placeholder_line(&line.text) {
             report.filtered_placeholders += 1;
             (LineDecisionKind::FilteredPlaceholder, false)
@@ -753,12 +944,14 @@ mod tests {
                     end: ms(1000),
                     text: "作词：张三".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(1000),
                     end: ms(3000),
                     text: "真歌词".into(),
                     words: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -784,24 +977,28 @@ mod tests {
                     end: ms(1),
                     text: "作词：张三".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(1),
                     end: ms(2),
                     text: "作曲：李四".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(2),
                     end: ms(3),
                     text: "第一句".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(3),
                     end: ms(4),
                     text: "第二句".into(),
                     words: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -818,24 +1015,28 @@ mod tests {
                     end: ms(1),
                     text: "作词：张三".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(1),
                     end: ms(2),
                     text: "作曲：李四".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(2),
                     end: ms(3),
                     text: "编曲：王五".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(3),
                     end: ms(4),
                     text: "唯一一句".into(),
                     words: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -855,18 +1056,21 @@ mod tests {
                     end: ms(1),
                     text: "作词：张三".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(1),
                     end: ms(2),
                     text: "暂无歌词".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: ms(2),
                     end: ms(3),
                     text: "真歌词".into(),
                     words: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -896,6 +1100,7 @@ mod tests {
                     end: ms(i as u64 + 1),
                     text: text.into(),
                     words: None,
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()
@@ -903,5 +1108,302 @@ mod tests {
         let report = apply_line_filters(&mut lyrics, &keep(""));
         assert!(report.ratio_protected, "3 条非空行全是署名 ⇒ 必须触发比例保护");
         assert_eq!(lyrics.lines.len(), 6, "保护生效时署名与空行全部保留");
+    }
+
+    fn lyrics_from(texts: &[&str]) -> Lyrics {
+        Lyrics {
+            lines: texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| Line {
+                    start: ms(i as u64),
+                    end: ms(i as u64 + 1),
+                    text: (*text).into(),
+                    words: None,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn with_artist(artist: &str) -> LineFilterOptions {
+        LineFilterOptions {
+            filter_credits: true,
+            filter_placeholders: true,
+            artist: artist.to_string(),
+            title: String::new(),
+        }
+    }
+
+    /// L4：复用 AF content.rs 的信息行/版权词表，并为新词表命中的行给出逐行原因。
+    #[test]
+    fn af_word_list_reasons_are_reported_per_line() {
+        let opts = keep("");
+        for (raw, expected, label) in [
+            ("℗ : Example Records", LineDecisionKind::FilteredInfoLine, "过滤:信息行"),
+            ("宣发：某某公司", LineDecisionKind::FilteredInfoLine, "过滤:信息行"),
+            ("翻译：外文组", LineDecisionKind::FilteredInfoLine, "过滤:信息行"),
+            ("Lyrics: someone", LineDecisionKind::FilteredCredit, "过滤:署名"),
+            ("腾讯享有翻译权", LineDecisionKind::FilteredCopyright, "过滤:版权声明"),
+            (
+                "未经许可不得使用本作品",
+                LineDecisionKind::FilteredCopyright,
+                "过滤:版权声明",
+            ),
+        ] {
+            let got = classify_line(raw, &opts);
+            assert_eq!(got, expected, "{raw}");
+            assert_eq!(got.label(), label, "{raw}");
+            assert!(!got.kept(), "被过滤的新词表行不能算保留：{raw}");
+            assert!(is_credit_line(raw), "新词表应识别为署名/信息行：{raw}");
+        }
+        // AF 明确不把这些当信息行：不能扩大误删面。
+        for raw in [
+            "℗ 2024 Example Records",
+            "未经许可使用本作品",
+            "制作回忆",
+            "Written by the wind",
+        ] {
+            assert_eq!(classify_line(raw, &opts), LineDecisionKind::Kept, "{raw}");
+            assert!(!is_credit_line(raw), "{raw}");
+        }
+    }
+
+    /// L4：瞬态提示（歌词加载中/制作中）有独立原因，同时保持占位口径兼容。
+    #[test]
+    fn transient_lines_get_their_own_reason_and_keep_placeholder_compat() {
+        let opts = keep("");
+        assert_eq!(LineDecisionKind::FilteredTransient.label(), "过滤:瞬态提示");
+        assert!(!LineDecisionKind::FilteredTransient.kept());
+        assert!(!LineDecisionKind::FilteredInfoLine.kept());
+        assert!(!LineDecisionKind::FilteredCopyright.kept());
+        for raw in [
+            "歌词加载中",
+            "歌词制作中",
+            "（歌詞製作中）",
+            "[歌词加载中，请稍候]",
+            "歌詞載入中",
+        ] {
+            assert_eq!(classify_line(raw, &opts), LineDecisionKind::FilteredTransient, "{raw}");
+            assert!(is_transient_line(raw), "{raw}");
+            // 兼容口径：瞬态行仍属于占位过滤（既有调用方/测试依赖）。
+            assert!(is_placeholder_line(raw), "{raw}");
+        }
+        // 普通占位仍归占位，并吸收 AF 的「该歌曲暂无歌词 / nolyrics」等写法。
+        for raw in ["暂无歌词", "该歌曲暂无歌词", "lyrics unavailable", "nolyrics"] {
+            assert_eq!(
+                classify_line(raw, &opts),
+                LineDecisionKind::FilteredPlaceholder,
+                "{raw}"
+            );
+            assert!(!is_transient_line(raw), "{raw}");
+        }
+        // 关闭占位开关时瞬态行保留（与原占位开关语义一致）。
+        let no_placeholder = LineFilterOptions {
+            filter_credits: true,
+            filter_placeholders: false,
+            artist: String::new(),
+            title: String::new(),
+        };
+        assert_eq!(classify_line("歌词加载中", &no_placeholder), LineDecisionKind::Kept);
+        // 纯音乐提示仍保留，不被瞬态/占位误伤（含 AF 繁体写法）。
+        for raw in ["纯音乐，请欣赏", "純音樂，請欣賞", "此歌曲為沒有填詞的純音樂"] {
+            assert_eq!(
+                classify_line(raw, &opts),
+                LineDecisionKind::KeptInstrumentalPrompt,
+                "{raw}"
+            );
+            assert!(is_instrumental_prompt(raw), "{raw}");
+            assert!(!is_transient_line(raw), "{raw}");
+            assert!(!is_placeholder_line(raw), "{raw}");
+        }
+    }
+
+    /// L4：头尾连续信息行推断（复用 AF check_info_lines），但不会连坐误删正文首句。
+    #[test]
+    fn head_and_tail_info_lines_are_inferred_from_position() {
+        let mut lyrics = lyrics_from(&[
+            "七里香",
+            "作词：方文山",
+            "窗外的麻雀",
+            "在电线杆上多嘴",
+            "我接着写",
+            "把永远爱你写进诗的结尾",
+            "℗ : Example Records",
+        ]);
+        let options = keep("").with_title("七里香");
+        let report = apply_line_filters(&mut lyrics, &options);
+        assert!(!report.ratio_protected, "3 条信息行 / 7 非空行不应触发保护");
+        assert_eq!(
+            report.decisions[0].kind,
+            LineDecisionKind::FilteredInfoLine,
+            "开头歌名行由头尾推断过滤"
+        );
+        assert_eq!(report.decisions[1].kind, LineDecisionKind::FilteredCredit);
+        assert_eq!(
+            report.decisions[6].kind,
+            LineDecisionKind::FilteredInfoLine,
+            "尾部 ℗ 信息行应被过滤"
+        );
+        assert_eq!(lyrics.lines.len(), 4, "四句正文留下");
+        assert_eq!(report.filtered_info_lines, 2);
+        assert_eq!(report.filtered_credits, 1);
+
+        // 没有元数据标题时，不做「首行连坐」推断：短歌首句正文必须保留。
+        let mut short = lyrics_from(&["第一句", "吉他 : 张泽平"]);
+        let report = apply_line_filters(&mut short, &keep(""));
+        assert!(!report.ratio_protected, "1 条署名 / 2 非空行恰好一半应过滤");
+        assert_eq!(
+            report.decisions[0].kind,
+            LineDecisionKind::Kept,
+            "首句正文不能被位置推断误删"
+        );
+        assert_eq!(report.decisions[1].kind, LineDecisionKind::FilteredCredit);
+        assert_eq!(short.lines.len(), 1);
+        assert_eq!(short.lines[0].text, "第一句");
+
+        // 元数据标题匹配首行时，哪怕只是歌名（不含歌手）也能按头部信息区过滤。
+        let mut titled = lyrics_from(&["夜曲", "编曲：某某", "一群嗜血的蚂蚁", "被腐肉所吸引"]);
+        let report = apply_line_filters(&mut titled, &keep("").with_title("夜曲"));
+        assert_eq!(report.decisions[0].kind, LineDecisionKind::FilteredInfoLine);
+        assert_eq!(report.decisions[1].kind, LineDecisionKind::FilteredCredit);
+        assert_eq!(titled.lines.len(), 2);
+    }
+
+    /// L4：多歌手拆分与演讲者标签豁免（单歌手 / 多歌手 / 全角冒号）。
+    #[test]
+    fn multi_artist_and_speaker_labels_are_exempt() {
+        // 不带元数据时，含关键词的演讲者标签确实会命中 AF 信息行词表。
+        for raw in ["钢琴家：", "钢琴家:", "Mixer:", "交响乐队："] {
+            assert!(is_credit_line(raw), "{raw}");
+        }
+        // 单歌手演讲者标签豁免（半角 / 全角冒号、冒号前带空格）。
+        for raw in ["钢琴家：", "钢琴家:", "钢琴家 :", "Mixer:"] {
+            let artist = if raw == "Mixer:" { "Mixer" } else { "钢琴家" };
+            assert!(!is_credit_line_with_artist(raw, Some(artist)), "{raw}");
+            assert_eq!(
+                classify_line(raw, &with_artist(artist)),
+                LineDecisionKind::Kept,
+                "{raw}"
+            );
+        }
+        // 多歌手：元数据以 `/`、`&`、`、` 等分隔时，任一歌手名都能豁免演讲者标签。
+        for artist in ["阿信 / 钢琴家", "钢琴家 & 阿信", "阿信、钢琴家", "阿信,钢琴家"] {
+            assert!(
+                !is_credit_line_with_artist("钢琴家：", Some(artist)),
+                "多歌手演讲者标签应豁免：{artist}"
+            );
+        }
+        assert!(!is_credit_line_with_artist("交响乐队：", Some("钢琴家 / 交响乐队")));
+        // 带内容的行不是纯演讲者标签：行首强匹配仍然删除。
+        assert!(is_credit_line_with_artist("钢琴家：某人", Some("钢琴家")));
+        assert!(is_credit_line_with_artist("翻译：阿信", Some("阿信")));
+        // 行中出现歌手名、关键词不在行首的弱匹配保守保留（与既有 40 词表一致）。
+        assert!(!is_credit_line_with_artist("周杰伦 - 翻译：阿信", Some("阿信")));
+        assert!(is_credit_line_with_artist("周杰伦 - 翻译：阿信", Some("别人")));
+    }
+
+    /// L4：新词表参与 50% 署名保护与整首兜底；逐行计数、原因标签与诊断格式保持兼容。
+    #[test]
+    fn ratio_protection_and_report_counts_cover_new_word_list() {
+        let mut protected = lyrics_from(&["宣发：某公司", "鸣谢：某团队", "未经许可不得使用本作品", "唯一一句"]);
+        let report = apply_line_filters(&mut protected, &keep(""));
+        assert!(
+            report.ratio_protected,
+            "3 条信息行/版权声明 / 4 非空行超过一半 ⇒ 整首兜底保留"
+        );
+        assert_eq!(protected.lines.len(), 4);
+        for decision in &report.decisions[..3] {
+            assert_eq!(decision.kind, LineDecisionKind::KeptByRatioProtection);
+            assert!(decision.kind.kept());
+        }
+        assert_eq!(report.decisions[3].kind, LineDecisionKind::Kept);
+        assert_eq!(report.filtered_info_lines, 0, "保护生效时不计数为已过滤");
+        assert_eq!(report.filtered_copyrights, 0);
+
+        let mut normal = lyrics_from(&[
+            "作词：张三",
+            "宣发：某公司",
+            "Lyrics: someone",
+            "腾讯享有翻译权",
+            "歌词加载中",
+            "暂无歌词",
+            "第一句",
+            "第二句",
+            "第三句",
+            "第四句",
+        ]);
+        let report = apply_line_filters(&mut normal, &keep(""));
+        assert!(!report.ratio_protected);
+        assert_eq!(normal.lines.len(), 4, "只留四句正文");
+        assert_eq!(report.filtered_credits, 2, "作词 + Lyrics:");
+        assert_eq!(report.filtered_info_lines, 1, "宣发");
+        assert_eq!(report.filtered_copyrights, 1, "腾讯翻译权");
+        assert_eq!(report.filtered_transients, 1, "歌词加载中");
+        assert_eq!(report.filtered_placeholders, 1, "暂无歌词");
+        assert_eq!(report.filtered_headers, 0);
+        assert_eq!(report.decisions[0].kind, LineDecisionKind::FilteredCredit);
+        assert_eq!(report.decisions[1].kind, LineDecisionKind::FilteredInfoLine);
+        assert_eq!(report.decisions[2].kind, LineDecisionKind::FilteredCredit);
+        assert_eq!(report.decisions[3].kind, LineDecisionKind::FilteredCopyright);
+        assert_eq!(report.decisions[4].kind, LineDecisionKind::FilteredTransient);
+        assert_eq!(report.decisions[5].kind, LineDecisionKind::FilteredPlaceholder);
+        assert_eq!(report.decisions[6].kind, LineDecisionKind::Kept);
+        let text = format_line_diagnostics(&report);
+        for needle in [
+            "[过滤:署名]",
+            "[过滤:信息行]",
+            "[过滤:版权声明]",
+            "[过滤:瞬态提示]",
+            "[过滤:占位]",
+            "[保留]",
+        ] {
+            assert!(text.contains(needle), "缺少诊断标签 {needle}：{text}");
+        }
+        assert!(text.contains("腾讯享有翻译权"), "诊断必须保留原文：{text}");
+        assert!(text.contains("[过滤:版权声明] 00:00.003 腾讯享有翻译权"), "{text}");
+    }
+
+    /// L4：新词表不与既有 40 词表 / 缩写 / 英文短语 / 标题头 / 占位/纯音乐口径冲突。
+    #[test]
+    fn new_word_list_does_not_change_legacy_filter_semantics() {
+        let opts = keep("");
+        for raw in [
+            "作词：张三",
+            "版权：某某公司",
+            "Lyrics by: John Doe",
+            "（作词：张三）",
+            "OP : 某某",
+        ] {
+            assert_eq!(
+                classify_line(raw, &opts),
+                LineDecisionKind::FilteredCredit,
+                "既有词表仍归署名：{raw}"
+            );
+        }
+        for raw in ["制作回忆", "演唱会开始", "曲终人散", "词不达意", "Written by the wind"] {
+            assert_eq!(classify_line(raw, &opts), LineDecisionKind::Kept, "{raw}");
+        }
+        assert_eq!(
+            classify_line("[Instrumental]", &opts),
+            LineDecisionKind::FilteredPlaceholder
+        );
+        assert_eq!(
+            classify_line("纯音乐，请欣赏", &opts),
+            LineDecisionKind::KeptInstrumentalPrompt
+        );
+        assert_eq!(classify_line("", &opts), LineDecisionKind::Kept);
+        let header = LineFilterOptions {
+            filter_credits: true,
+            filter_placeholders: true,
+            artist: "徐千雅".into(),
+            title: "坐上火车去拉萨".into(),
+        };
+        assert_eq!(
+            classify_line("坐上火车去拉萨 - 徐千雅 (Kiya Xu)", &header),
+            LineDecisionKind::FilteredHeader,
+            "标题头仍优先于署名/信息行"
+        );
     }
 }

@@ -1,0 +1,64 @@
+{
+  "case_id": "retrieval-backoff-exhaustion",
+  "retrieval_steps": [
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "退避测试",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 0, "playing": true, "expected": { "status": "start", "ticket": "t1" } },
+    { "action": "complete", "now_ms": 100, "ticket": "t1", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 1000, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1100 } },
+    { "action": "poll", "now_ms": 2099, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1 } },
+    { "action": "poll", "now_ms": 2100, "playing": true, "expected": { "status": "start", "ticket": "t2" } },
+    { "action": "complete", "now_ms": 3000, "ticket": "t2", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 3000, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 4000 } },
+    { "action": "poll", "now_ms": 6999, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1 } },
+    { "action": "poll", "now_ms": 7000, "playing": true, "expected": { "status": "start", "ticket": "t3" } },
+    { "action": "complete", "now_ms": 8000, "ticket": "t3", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 8000, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 8000 } },
+    { "action": "poll", "now_ms": 15999, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1 } },
+    { "action": "poll", "now_ms": 16000, "playing": true, "expected": { "status": "start", "ticket": "t4" } },
+    { "action": "complete", "now_ms": 17000, "ticket": "t4", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 17000, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 16000 } },
+    { "action": "poll", "now_ms": 32999, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1 } },
+    { "action": "poll", "now_ms": 33000, "playing": true, "expected": { "status": "start", "ticket": "t5" } },
+    { "action": "complete", "now_ms": 40000, "ticket": "t5", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 40000, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 30000 } },
+    { "action": "poll", "now_ms": 40000, "playing": false, "expected": { "status": "paused" } },
+    { "action": "poll", "now_ms": 69999, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1 } },
+    { "action": "poll", "now_ms": 70000, "playing": true, "expected": { "status": "start", "ticket": "t6" } },
+    { "action": "complete", "now_ms": 75000, "ticket": "t6", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 75000, "playing": false, "expected": { "status": "paused" } },
+    { "action": "poll", "now_ms": 104999, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1 } },
+    { "action": "poll", "now_ms": 105000, "playing": true, "expected": { "status": "start", "ticket": "t7" } },
+    { "action": "complete", "now_ms": 110000, "ticket": "t7", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 140000, "playing": true, "expected": { "status": "start", "ticket": "t8" } },
+    { "action": "complete", "now_ms": 145000, "ticket": "t8", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 175000, "playing": true, "expected": { "status": "start", "ticket": "t9" } },
+    { "action": "complete", "now_ms": 180000, "ticket": "t9", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 210000, "playing": true, "expected": { "status": "start", "ticket": "t10" } },
+    { "action": "complete", "now_ms": 215000, "ticket": "t10", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 215000, "playing": true, "expected": { "status": "exhausted" } },
+    { "action": "poll", "now_ms": 999999, "playing": false, "expected": { "status": "exhausted" } },
+    { "action": "settings_changed" },
+    { "action": "poll", "now_ms": 1000000, "playing": false, "expected": { "status": "start", "ticket": "t11" } },
+    {
+      "action": "complete",
+      "now_ms": 1000001,
+      "ticket": "t11",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:01.00]退避测试\n[00:05.00]第二行",
+        "duration_ms": 9000
+      },
+      "accepted": true
+    },
+    { "action": "poll", "now_ms": 1000002, "playing": false, "expected": { "status": "available", "end_ms": 9000 } }
+  ]
+}

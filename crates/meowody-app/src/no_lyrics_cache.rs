@@ -49,7 +49,11 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "no-lyrics-cache.json";
 
 /// 文件格式版本。结构变了就 +1；读到不认识的版本按空缓存覆盖。
-pub const CACHE_VERSION: u32 = 1;
+///
+/// v2（歌词升级 L3）：缓存键新增 `sources_scope`（本次确认时启用的在线源集合，
+/// 排序后用逗号连接）。用户后来在设置里多开一个来源时，旧结论不再命中（其他源可能有词）；
+/// v1 条目迁移保留并标记为旧默认来源集合 `netease,qq`。
+pub const CACHE_VERSION: u32 = 2;
 
 /// 一条「确认无歌词」结论的保质期：7 天。
 ///
@@ -85,6 +89,9 @@ pub struct NoLyricsKey {
     filter_credits: bool,
     /// 是否过滤占位行（参与「有没有可播歌词」判定）。
     filter_placeholders: bool,
+    /// v2：确认无歌词时启用的在线来源集合（排序逗号连接；v1 旧条目迁移为 `netease,qq`）。
+    #[serde(default)]
+    sources_scope: String,
 }
 
 impl NoLyricsKey {
@@ -108,7 +115,25 @@ impl NoLyricsKey {
             conversion: conversion_code(conversion).to_owned(),
             filter_credits,
             filter_placeholders,
+            sources_scope: String::new(),
         }
+    }
+
+    /// v2：把当前启用的在线来源集合纳入键（排序去重；空 = 默认 `netease,qq`）。
+    pub fn with_sources(mut self, enabled: &[String]) -> Self {
+        let mut ids: Vec<String> = if enabled.is_empty() {
+            vec!["netease".to_owned(), "qq".to_owned()]
+        } else {
+            enabled
+                .iter()
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty())
+                .collect()
+        };
+        ids.sort();
+        ids.dedup();
+        self.sources_scope = ids.join(",");
+        self
     }
 }
 
@@ -274,6 +299,17 @@ impl NoLyricsCache {
         let mut dirty = false;
         let mut records = match serde_json::from_slice::<StoredFile>(&raw) {
             Ok(file) if file.version == CACHE_VERSION => file.entries,
+            Ok(mut file) if file.version == 1 => {
+                // v1 → v2 迁移：保留旧条目，来源范围标记为旧版唯一可能的默认来源集合。
+                for record in &mut file.entries {
+                    if record.key.sources_scope.is_empty() {
+                        record.key.sources_scope = "netease,qq".to_owned();
+                    }
+                }
+                tracing::info!(entries = file.entries.len(), "无歌词缓存 v1→v2 迁移，保留旧条目");
+                dirty = true;
+                file.entries
+            }
             Ok(file) => {
                 tracing::warn!(
                     path = %crate::logging::RedactedPath(&self.path),
@@ -485,6 +521,30 @@ mod tests {
         key(Some(&n.to_string()), &format!("歌{n}"), "歌手")
     }
 
+    #[test]
+    fn v1_cache_migrates_to_v2_and_keeps_entries() {
+        let dir = tmp_dir("v1migrate");
+        let p = dir.join(FILE_NAME);
+        // v1 条目：key 里没有 sources_scope 字段。
+        let v1 = format!(
+            r#"{{"version":1,"entries":[{{"key":{{"title":"a","artist":"b","aumid":"cloudmusic.exe","netease_song_id":null,"conversion":"none","filter_credits":true,"filter_placeholders":true}},"duration_ms":1234,"confirmed_at_unix":{}}}]}}"#,
+            T0_SECS + 1500
+        );
+        fs::write(&p, v1).unwrap();
+        let mut cache = NoLyricsCache::new(p.clone(), true, at(2000));
+        assert_eq!(cache.len(), 1, "v1 条目迁移后必须保留");
+        let identity = TrackIdentity::new(None, "A", "B");
+        let key = NoLyricsKey::new(&identity, "cloudmusic.exe", ChineseConversion::None, true, true)
+            .with_sources(&["qq".into(), "netease".into()]);
+        assert_eq!(cache.lookup(&key, at(2000)), Some(1234));
+        // 迁移后写回版本 2。
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert_eq!(on_disk["version"], 2);
+        // 多开一个来源后，旧结论不再命中（其他源可能有歌词）。
+        let expanded = NoLyricsKey::new(&identity, "cloudmusic.exe", ChineseConversion::None, true, true)
+            .with_sources(&["netease".into(), "qq".into(), "kugou".into()]);
+        assert_eq!(cache.lookup(&expanded, at(2000)), None, "多开来源后旧结论不再命中");
+    }
     #[test]
     fn cache_path_sits_next_to_config() {
         let cfg = Path::new(r"C:\Users\someone\AppData\Local\Meowody\config.toml");

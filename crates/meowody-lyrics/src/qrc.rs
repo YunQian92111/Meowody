@@ -397,7 +397,7 @@ pub fn qrc_to_lyrics(plain: &str) -> Lyrics {
             .map(|(s, e, t)| Word {
                 start: Duration::from_millis(*s),
                 end: Duration::from_millis(*e),
-                chars: t.chars().count().max(1),
+                text: t.clone(),
             })
             .collect();
         let (end, words) = if words.is_empty() {
@@ -411,6 +411,7 @@ pub fn qrc_to_lyrics(plain: &str) -> Lyrics {
             end,
             text: q.text,
             words,
+            ..Default::default()
         });
     }
 
@@ -619,9 +620,9 @@ mod tests {
         assert_eq!(lyrics.lines[0].text, "天黑了");
         let w0 = lyrics.lines[0].words.as_ref().expect("应有逐字");
         assert_eq!(w0.len(), 3);
-        assert_eq!((w0[0].start, w0[0].end, w0[0].chars), (ms(1000), ms(1300), 1));
-        assert_eq!((w0[1].start, w0[1].end, w0[1].chars), (ms(1300), ms(1600), 1));
-        assert_eq!((w0[2].start, w0[2].end, w0[2].chars), (ms(1600), ms(2000), 1));
+        assert_eq!((w0[0].start, w0[0].end, w0[0].chars()), (ms(1000), ms(1300), 1));
+        assert_eq!((w0[1].start, w0[1].end, w0[1].chars()), (ms(1300), ms(1600), 1));
+        assert_eq!((w0[2].start, w0[2].end, w0[2].chars()), (ms(1600), ms(2000), 1));
         // 第二行：start=3000，end=3000+1300=4300。
         assert_eq!(lyrics.lines[1].start, ms(3000));
         assert_eq!(lyrics.lines[1].end, ms(4300));
@@ -658,9 +659,9 @@ mod tests {
         let l = qrc_to_lyrics("[0]天(0,0)黑(0,300)了(300,400)\n");
         let words = l.lines[0].words.as_ref().unwrap();
         assert_eq!(words.len(), 2, "零长段不单独占位");
-        let total: usize = words.iter().map(|w| w.chars).sum();
+        let total: usize = words.iter().map(|w| w.chars()).sum();
         assert_eq!(total, l.lines[0].text.chars().count(), "words 必须覆盖整行文字");
-        assert_eq!(words[0].chars, 2, "行首零长段的字挂到下一段");
+        assert_eq!(words[0].chars(), 2, "行首零长段的字挂到下一段");
         assert_eq!((words[0].start, words[0].end), (ms(0), ms(300)));
     }
 

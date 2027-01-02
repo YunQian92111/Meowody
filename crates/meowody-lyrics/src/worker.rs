@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// 歌词升级 L2/L3：v2 取词编排、渐进发布（临时结果）、失败退避/尝试上限与有词 LRU 缓存
+// 改编自 af-desktop/AF-Desktop commit 4551aff 的 crates/af-lyrics/src/retrieval.rs 与
+// apps/af-runtime/src/lyrics/coordinator.rs（经 crate::pipeline 与 crate::af_lyrics 使用，GPL-3.0-only）；
+// 旧单源路径与主线程调度门控为 Meowody 原有实现。
 //! 歌词工作线程：tokio runtime + 有界通道（§8.2 的 lyrics-rt）。
 //!
 //! # 为什么必须独立线程（AC-5.8）
@@ -30,16 +34,23 @@
 //! 一次只跑一个检索。检索中再来的请求进 `pending`（只保留最新的一个），
 //! 当前检索结束后立刻处理 —— 这是 AF-Media-Bar 的重入保护思路。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::LyricsBundle;
+use crate::af_lyrics::retrieval::{Decision, Resolution, Retrieval, Ticket, TrackKey};
+use crate::af_lyrics::{Content as AfContent, Document as AfDocument, Format as AfFormat};
 use crate::convert::{ChineseConversion, SharedConverter, shared};
+use crate::document::document_to_parsed;
 use crate::line_filter::LineFilterOptions;
+use crate::lrc::{Line as LrcLine, Lyrics, Word as LrcWord};
+use crate::pipeline::{self, EngineRequest, EngineSettings, ResolvedPayload};
 use crate::sources::{AppKind, LyricSource, LyricsQuery, fetch_lyrics_with_options};
+use meowody_core::{LyricsLocalMode, LyricsOnlineRule};
 
 /// 唤醒信号的通道深度。
 ///
@@ -104,6 +115,56 @@ pub struct LyricsRequest {
     ///
     /// **有它就不用标题模糊匹配**：见 [`LyricsQuery::netease_song_id`] 的说明。
     pub netease_song_id: Option<String>,
+    /// 专辑名（歌词升级 L2：在线候选打分 0.1 权重；空 = 未知）。
+    pub album: String,
+    /// 当前是否在播放（暂停后失败不再安排重试冷却，AF `Retrieval::poll` 口径）。
+    pub playing: bool,
+    /// 启用的在线来源 ID（配置 `[lyrics.sources].enabled`；空 = 默认网易云 + QQ）。
+    pub sources_enabled: Vec<String>,
+    /// 手动优先级（配置 `[lyrics.sources].priority`）。
+    pub source_priority: Vec<String>,
+    /// 多源在线规则。
+    pub online_rule: LyricsOnlineRule,
+    /// 逐字优先。
+    pub prefer_word_by_word: bool,
+    /// 本地歌词目录（配置 `[lyrics.local].directories`）。
+    pub local_dirs: Vec<String>,
+    /// 本地歌词库模式。
+    pub local_mode: LyricsLocalMode,
+    /// 失败重试预算（0 = 默认 10 次）。
+    pub retry_budget: u8,
+    /// 歌词 v2 管线本地灰度开关（false = 回退旧版单源路径）。
+    pub pipeline_v2: bool,
+    /// 译文+音译并存。
+    pub bilingual_coexist: bool,
+}
+
+impl Default for LyricsRequest {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            artist: String::new(),
+            aumid: String::new(),
+            duration_ms: 0,
+            enabled: true,
+            offline: false,
+            conversion: ChineseConversion::None,
+            filter_credits: true,
+            filter_placeholders: true,
+            netease_song_id: None,
+            album: String::new(),
+            playing: true,
+            sources_enabled: Vec::new(),
+            source_priority: Vec::new(),
+            online_rule: LyricsOnlineRule::Default,
+            prefer_word_by_word: true,
+            local_dirs: Vec::new(),
+            local_mode: LyricsLocalMode::FallbackOnly,
+            retry_budget: 0,
+            pipeline_v2: true,
+            bilingual_coexist: true,
+        }
+    }
 }
 
 /// 歌词检索去重键（含影响解析结果的设置，规则变了必须重新取词）。
@@ -116,6 +177,15 @@ struct LyricsRequestKey {
     conversion: ChineseConversion,
     filter_credits: bool,
     filter_placeholders: bool,
+    album: String,
+    sources_enabled: Vec<String>,
+    source_priority: Vec<String>,
+    online_rule: LyricsOnlineRule,
+    prefer_word_by_word: bool,
+    local_dirs: Vec<String>,
+    local_mode: LyricsLocalMode,
+    pipeline_v2: bool,
+    bilingual_coexist: bool,
 }
 
 impl LyricsRequest {
@@ -172,6 +242,15 @@ impl LyricsRequest {
             conversion: self.conversion,
             filter_credits: self.filter_credits,
             filter_placeholders: self.filter_placeholders,
+            album: self.album.to_lowercase(),
+            sources_enabled: self.sources_enabled.clone(),
+            source_priority: self.source_priority.clone(),
+            online_rule: self.online_rule,
+            prefer_word_by_word: self.prefer_word_by_word,
+            local_dirs: self.local_dirs.clone(),
+            local_mode: self.local_mode,
+            pipeline_v2: self.pipeline_v2,
+            bilingual_coexist: self.bilingual_coexist,
         }
     }
 
@@ -186,6 +265,56 @@ impl LyricsRequest {
             title: self.title.clone(),
             artist: self.artist.clone(),
             netease_song_id: self.netease_song_id.clone(),
+            album: self.album.clone(),
+            duration_ms: (self.duration_ms > 0).then_some(self.duration_ms),
+            playback_source: self.aumid.clone(),
+            source_track_id: None,
+        }
+    }
+
+    /// v2 管线请求。
+    fn engine_request(&self) -> EngineRequest {
+        EngineRequest {
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration_ms: (self.duration_ms > 0).then_some(self.duration_ms),
+            playback_source: self.aumid.clone(),
+            netease_song_id: self
+                .netease_song_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
+    /// v2 管线设置（来自配置）。
+    fn engine_settings(&self) -> EngineSettings {
+        let enabled = if self.sources_enabled.is_empty() {
+            vec!["netease".to_owned(), "qq".to_owned()]
+        } else {
+            self.sources_enabled.clone()
+        };
+        EngineSettings {
+            enabled_source_ids: enabled,
+            priority_source_ids: self.source_priority.clone(),
+            online_rule: match self.online_rule {
+                LyricsOnlineRule::Default => crate::af_lyrics::arbitration::OnlineRule::Default,
+                LyricsOnlineRule::Sequential => crate::af_lyrics::arbitration::OnlineRule::Sequential,
+                LyricsOnlineRule::ParallelOrdered => crate::af_lyrics::arbitration::OnlineRule::ParallelOrdered,
+                LyricsOnlineRule::ParallelFirstAvailable => {
+                    crate::af_lyrics::arbitration::OnlineRule::ParallelFirstAvailable
+                }
+            },
+            prefer_word_by_word: self.prefer_word_by_word,
+            local_roots: self.local_dirs.iter().map(std::path::PathBuf::from).collect(),
+            local_mode: match self.local_mode {
+                LyricsLocalMode::Disabled => crate::af_lyrics::arbitration::LocalMode::Disabled,
+                LyricsLocalMode::First => crate::af_lyrics::arbitration::LocalMode::First,
+                LyricsLocalMode::FallbackOnly => crate::af_lyrics::arbitration::LocalMode::FallbackOnly,
+            },
+            retry_budget: self.retry_budget,
         }
     }
 
@@ -193,6 +322,31 @@ impl LyricsRequest {
     pub fn identity(&self) -> crate::TrackIdentity {
         crate::TrackIdentity::new(self.netease_song_id.clone(), &self.title, &self.artist)
     }
+}
+
+/// 单个在线源的诊断统计（worker 健康 / 源站延迟，歌词升级 L6）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceStat {
+    /// 来源显示名。
+    pub source: String,
+    pub attempts: u32,
+    pub successes: u32,
+    pub failures: u32,
+    pub last_latency_ms: u64,
+    pub last_reachable: bool,
+    pub last_error: Option<String>,
+}
+
+/// worker 运行状态快照（诊断页用：取词 State / 重试次数 / 冷却剩余 / 源站统计）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerStatus {
+    pub state: String,
+    pub track_title: String,
+    pub retries: u8,
+    pub cooldown_ms: u64,
+    pub last_source: Option<String>,
+    pub pipeline_v2: bool,
+    pub sources: Vec<SourceStat>,
 }
 
 /// 对外句柄（主线程侧）。
@@ -212,6 +366,8 @@ pub struct WorkerHandle {
     shutdown: Arc<AtomicBool>,
     /// 当前的繁简转换方向（主线程可改，工作线程读）。
     converter: SharedConverter,
+    /// 诊断状态（取词 State / 重试 / 冷却 / 源站延迟）。
+    status: Arc<Mutex<WorkerStatus>>,
 }
 
 impl std::fmt::Debug for WorkerHandle {
@@ -244,6 +400,11 @@ impl LyricsWorker {
         let alive = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(AtomicBool::new(false));
         let converter = shared(conversion);
+        let status = Arc::new(Mutex::new(WorkerStatus {
+            state: "空闲".into(),
+            pipeline_v2: true,
+            ..Default::default()
+        }));
 
         let thread = {
             let completed = completed.clone();
@@ -253,11 +414,21 @@ impl LyricsWorker {
             let converter = converter.clone();
             let request = request.clone();
             let result_slot = result.clone();
+            let status = status.clone();
             std::thread::Builder::new()
                 .name("meowody-lyrics-rt".into())
                 .spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_loop(signal_rx, request, result_slot, completed, busy, shutdown, converter);
+                        run_loop(
+                            signal_rx,
+                            request,
+                            result_slot,
+                            completed,
+                            busy,
+                            shutdown,
+                            converter,
+                            status,
+                        );
                     }));
                     if outcome.is_err() {
                         tracing::warn!("歌词线程异常退出（其余功能不受影响）");
@@ -277,6 +448,7 @@ impl LyricsWorker {
                 alive,
                 shutdown,
                 converter,
+                status,
             }),
             thread: Some(thread),
         })
@@ -339,9 +511,6 @@ impl WorkerHandle {
 
     /// 改繁简转换方向（下一轮检索生效；已有的 bundle 需要重新请求）。
     pub fn set_conversion(&self, dir: ChineseConversion) {
-        // `ChineseConverter::set_direction` 要 &mut，而这里是共享 Arc。
-        // 用内部可变性：直接换一个新的转换器是更简单的做法 —— 但那样主线程持有的
-        // 句柄就指向旧的了。这里用一个原子的「待应用方向」更稳妥。
         self.converter.replace_direction(dir);
     }
 
@@ -351,37 +520,667 @@ impl WorkerHandle {
     }
 
     /// 是否正在检索。
-    #[cfg(test)]
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
 
     /// 已完成次数。
-    #[cfg(test)]
     pub fn completed(&self) -> u64 {
         self.completed.load(Ordering::Relaxed)
     }
 
     /// 线程是否活着。
-    #[cfg(test)]
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
+    /// 运行状态快照（取词 State / 重试次数 / 冷却剩余 / 源站延迟）。
+    pub fn status(&self) -> WorkerStatus {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
     /// 诊断字符串（AC-NF5.1 的「歌词命中状态」）。
-    #[cfg(test)]
     pub fn summary(&self) -> String {
-        format!(
-            "歌词线程={} 检索中={} 已完成={} 转换={:?}",
+        let status = self.status();
+        let mut text = format!(
+            "歌词线程={} 检索中={} 已完成={} 转换={:?} 取词状态={} 重试={} 冷却剩余={}ms 管线={}",
             if self.is_alive() { "运行中" } else { "已停止" },
             if self.is_busy() { "是" } else { "否" },
             self.completed(),
-            self.conversion()
-        )
+            self.conversion(),
+            if status.state.is_empty() {
+                "空闲"
+            } else {
+                &status.state
+            },
+            status.retries,
+            status.cooldown_ms,
+            if status.pipeline_v2 { "v2" } else { "legacy" },
+        );
+        for stat in &status.sources {
+            text.push_str(&format!(
+                " | 源{}: 尝试{} 成功{} 失败{} 延迟{}ms 可达={}",
+                stat.source, stat.attempts, stat.successes, stat.failures, stat.last_latency_ms, stat.last_reachable
+            ));
+            if let Some(err) = &stat.last_error {
+                text.push_str(&format!(" 最近错误={err}"));
+            }
+        }
+        text
     }
 }
 
-/// 工作线程主循环。
+// ---------------------------------------------------------------------------
+// 工作线程核心：AF `Retrieval` 状态机 + 可取消的并发取词线程 + 渐进发布
+// ---------------------------------------------------------------------------
+
+const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RETRY_BUDGET: u8 = 10;
+
+struct InFlight {
+    #[allow(dead_code)]
+    key: LyricsRequestKey,
+    track: Option<TrackKey>,
+    #[allow(dead_code)]
+    generation: u64,
+    ticket: Option<Ticket>,
+}
+
+enum FetchOutcome {
+    /// v2 管线最终结果（`None` = 暂时失败）。
+    V2(Option<ResolvedPayload>),
+    /// v2 管线临时结果（先出 LRC / 更快的高分结果）。
+    V2Provisional(ResolvedPayload),
+    /// 旧版单源管线结果（`pipeline_v2 = false` 灰度回退）。
+    Legacy(LyricsBundle),
+}
+
+struct FetchDone {
+    generation: u64,
+    key: LyricsRequestKey,
+    request: LyricsRequest,
+    outcome: FetchOutcome,
+    elapsed_ms: u64,
+}
+
+struct WorkerCore {
+    converter: SharedConverter,
+    result: Arc<LatestSlot<LyricsBundle>>,
+    completed: Arc<AtomicU64>,
+    busy: Arc<AtomicBool>,
+    status: Arc<Mutex<WorkerStatus>>,
+    done_tx: Sender<FetchDone>,
+    generation: u64,
+    current: Option<InFlight>,
+    current_track: Option<TrackKey>,
+    retrieval: Retrieval,
+    cache: VecDeque<(TrackKey, ResolvedPayload)>,
+    last_key: Option<LyricsRequestKey>,
+    last_bundle: LyricsBundle,
+    last_request: Option<LyricsRequest>,
+    retry_due: Option<Instant>,
+    attempts_since_success: u8,
+    started: Instant,
+}
+
+impl WorkerCore {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn set_state(&self, state: &str) {
+        if let Ok(mut status) = self.status.lock() {
+            status.state = state.to_owned();
+        }
+    }
+
+    fn set_cooldown(&self, remaining_ms: u64) {
+        if let Ok(mut status) = self.status.lock() {
+            status.cooldown_ms = remaining_ms;
+            status.retries = self.attempts_since_success;
+        }
+    }
+
+    fn process_request(&mut self, req: LyricsRequest) {
+        self.retry_due = None;
+        let key = req.key();
+        // 歌词升级 L4：完全离线模式下仍可使用本地歌词库（不联网）；没有可用本地目录时才跳过。
+        let offline_local_only = req.offline
+            && req.pipeline_v2
+            && req.local_mode != LyricsLocalMode::Disabled
+            && !req.local_dirs.is_empty()
+            && !req.title.trim().is_empty();
+        if !offline_local_only && let Some(reason) = req.skip_reason() {
+            tracing::debug!(reason, "跳过歌词检索");
+            self.generation += 1;
+            self.current = None;
+            self.current_track = None;
+            self.retrieval.select(None);
+            self.busy.store(false, Ordering::Relaxed);
+            self.last_key = Some(key);
+            self.last_bundle = LyricsBundle::default();
+            self.result.put(self.last_bundle.clone());
+            self.set_state("跳过");
+            return;
+        }
+        if let Ok(mut status) = self.status.lock() {
+            status.track_title = req.title.clone();
+            status.pipeline_v2 = req.pipeline_v2;
+        }
+        self.last_request = Some(req.clone());
+
+        if !req.pipeline_v2 {
+            let decision = fetch_decision(&req, self.last_key.as_ref(), self.last_bundle.has_lyrics());
+            match decision {
+                FetchDecision::Skip(reason) => {
+                    tracing::debug!(reason, "跳过歌词检索");
+                    self.generation += 1;
+                    self.current = None;
+                    self.current_track = None;
+                    self.retrieval.select(None);
+                    self.busy.store(false, Ordering::Relaxed);
+                    self.last_key = Some(key);
+                    self.last_bundle = LyricsBundle::default();
+                    self.result.put(self.last_bundle.clone());
+                    self.set_state("跳过");
+                    return;
+                }
+                FetchDecision::ReuseCached => {
+                    self.result.put(self.last_bundle.clone());
+                    return;
+                }
+                FetchDecision::Fetch => {}
+            }
+            self.spawn_legacy(req, key);
+            return;
+        }
+
+        // ---- v2 多源管线 ----
+        let track = TrackKey::new("meowody", &req.aumid, &req.title, &req.artist, &req.album)
+            .with_source_track_id(req.netease_song_id.as_deref());
+        if self.current_track.as_ref() != Some(&track) {
+            tracing::debug!(?track, "歌词取词曲目身份变化");
+            // 切曲：AF `Retrieval::select` 会取消旧 ticket；本端 generation 让迟到结果失效。
+            self.generation += 1;
+            self.current = None;
+            self.busy.store(false, Ordering::Relaxed);
+            self.current_track = Some(track.clone());
+            self.retrieval.select(Some(track.clone()));
+        } else if self.current.is_some() {
+            // 同一首在途：忽略重复提交（主线程门控重试/帧轮询都可能重复发）。
+            return;
+        } else {
+            self.retrieval.select(Some(track.clone()));
+        }
+        // 重试预算（0 = 默认 10；>10 夹到 10）注入 AF `Retrieval`。
+        self.retrieval.set_retry_budget(req.retry_budget.min(MAX_RETRY_BUDGET));
+        let now = self.now_ms();
+        match self.retrieval.poll(now, req.playing) {
+            Decision::Start(ticket) => {
+                self.generation += 1;
+                let generation = self.generation;
+                self.current = Some(InFlight {
+                    key: key.clone(),
+                    track: Some(track),
+                    generation,
+                    ticket: Some(ticket.clone()),
+                });
+                self.last_key = Some(key);
+                self.busy.store(true, Ordering::Relaxed);
+                self.set_state("取词中");
+                self.spawn_v2(req, generation, ticket);
+            }
+            Decision::Cached(resolution) => {
+                if let Some(payload) = self.payload_from_resolution(&track, resolution, &req) {
+                    self.attempts_since_success = 0;
+                    let bundle = finalize_bundle(&req, payload, &self.converter, false);
+                    self.last_key = Some(key);
+                    self.last_bundle = bundle.clone();
+                    self.result.put(bundle);
+                    self.completed.fetch_add(1, Ordering::Relaxed);
+                    self.set_state("已缓存");
+                }
+            }
+            Decision::Idle => {
+                self.set_state("空闲");
+            }
+            Decision::Pending => {
+                self.set_state("在途");
+            }
+            Decision::Paused => {
+                self.set_state("已暂停");
+            }
+            Decision::CoolingDown { remaining_ms } => {
+                self.set_state("冷却中");
+                self.set_cooldown(remaining_ms);
+                self.retry_due = Some(Instant::now() + Duration::from_millis(remaining_ms.max(1)));
+            }
+            Decision::Exhausted => {
+                self.set_state("重试耗尽");
+                let bundle = failure_bundle(&req);
+                self.last_key = Some(key);
+                self.last_bundle = bundle.clone();
+                self.result.put(bundle);
+                self.completed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn spawn_v2(&mut self, req: LyricsRequest, generation: u64, ticket: Ticket) {
+        let done_tx = self.done_tx.clone();
+        let emit_tx = self.done_tx.clone();
+        let key = req.key();
+        let emit_key = key.clone();
+        let emit_req = req.clone();
+        let emit_generation = generation;
+        let result_identity = req.identity();
+        let emit = move |payload: ResolvedPayload| {
+            let _ = emit_tx.send(FetchDone {
+                generation: emit_generation,
+                key: emit_key.clone(),
+                request: emit_req.clone(),
+                outcome: FetchOutcome::V2Provisional(payload),
+                elapsed_ms: 0,
+            });
+        };
+        let _ = result_identity;
+        let spawned = std::thread::Builder::new()
+            .name("meowody-lyrics-fetch".into())
+            .spawn(move || {
+                let started_at = Instant::now();
+                let line_options = req.filter_options();
+                let engine_request = req.engine_request();
+                let mut settings = req.engine_settings();
+                if req.offline {
+                    // 离线：清空在线源，只走本地歌词库（网络仅歌词检索红线，不触网）。
+                    settings.enabled_source_ids.clear();
+                }
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pipeline::fetch_lyrics_v2(&engine_request, &line_options, &settings, &ticket, &emit)
+                }))
+                .ok()
+                .flatten();
+                // 搜索命中后补曲目时长（网易云候选 id）：在 fetch 线程做，不阻塞控制线程。
+                let outcome = outcome.map(|mut payload| {
+                    if payload.source == Some(LyricSource::Netease)
+                        && payload.duration_ms == 0
+                        && let Some(id) = payload.netease_song_id.as_deref()
+                    {
+                        let request_song_id = req
+                            .netease_song_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty());
+                        let duration = resolve_search_duration_ms(
+                            request_song_id,
+                            LyricSource::Netease,
+                            Some(id),
+                            req.duration_ms,
+                            crate::sources::fetch_duration_ms,
+                        );
+                        if duration > 0 {
+                            payload.duration_ms = duration;
+                        }
+                    }
+                    payload
+                });
+                let _ = done_tx.send(FetchDone {
+                    generation,
+                    key,
+                    request: req,
+                    outcome: FetchOutcome::V2(outcome),
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                });
+            })
+            .ok();
+        if spawned.is_none() {
+            tracing::warn!("歌词取词线程启动失败");
+            self.busy.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_legacy(&mut self, req: LyricsRequest, key: LyricsRequestKey) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.retrieval.select(None);
+        self.current = Some(InFlight {
+            key: key.clone(),
+            track: None,
+            generation,
+            ticket: None,
+        });
+        self.last_key = Some(key.clone());
+        self.busy.store(true, Ordering::Relaxed);
+        self.set_state("旧管线取词中");
+        let done_tx = self.done_tx.clone();
+        let converter = self.converter.clone();
+        let _ = std::thread::Builder::new()
+            .name("meowody-lyrics-legacy".into())
+            .spawn(move || {
+                let started_at = Instant::now();
+                let bundle = do_fetch(&req, &converter);
+                let _ = done_tx.send(FetchDone {
+                    generation,
+                    key,
+                    request: req,
+                    outcome: FetchOutcome::Legacy(bundle),
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                });
+            });
+    }
+
+    fn on_done(&mut self, done: FetchDone) {
+        if done.generation != self.generation {
+            return;
+        }
+        match done.outcome {
+            FetchOutcome::V2Provisional(payload) => {
+                let ticket = self.current.as_ref().and_then(|current| current.ticket.clone());
+                if let Some(ticket) = &ticket
+                    && let Some(resolution) = payload_to_resolution(&payload)
+                {
+                    // AF `Retrieval::update_provisional`：不结束 pending，更新当前曲目缓存。
+                    self.retrieval.update_provisional(ticket, resolution);
+                }
+                if let Some(track) = self.current_track.clone() {
+                    self.cache_payload(&track, &payload);
+                }
+                let bundle = finalize_bundle(&done.request, payload, &self.converter, true);
+                self.set_state("临时结果");
+                self.result.put(bundle);
+            }
+            FetchOutcome::V2(outcome) => {
+                let now = self.now_ms();
+                let ticket = self.current.as_ref().and_then(|current| current.ticket.clone());
+                let track = self.current.as_ref().and_then(|current| current.track.clone());
+                let resolution = outcome.as_ref().and_then(payload_to_resolution);
+                if let Some(ticket) = &ticket
+                    && !self.retrieval.complete(ticket, resolution, now)
+                {
+                    // 已经被切曲/清理取消的旧请求：结果作废。
+                    return;
+                }
+                self.current = None;
+                self.busy.store(false, Ordering::Relaxed);
+                self.completed.fetch_add(1, Ordering::Relaxed);
+                match outcome {
+                    Some(payload) => {
+                        if let Some(track) = track {
+                            self.cache_payload(&track, &payload);
+                        }
+                        self.attempts_since_success = 0;
+                        let bundle = finalize_bundle(&done.request, payload, &self.converter, false);
+                        self.record_source_stats(&done.request, Some(&bundle), done.elapsed_ms);
+                        self.last_key = Some(done.key);
+                        self.last_bundle = bundle.clone();
+                        self.result.put(bundle);
+                        self.set_state("完成");
+                        if let Ok(mut status) = self.status.lock() {
+                            status.retries = 0;
+                            status.cooldown_ms = 0;
+                        }
+                    }
+                    None => {
+                        self.attempts_since_success = self.attempts_since_success.saturating_add(1);
+                        let bundle = failure_bundle(&done.request);
+                        self.record_source_stats(&done.request, None, done.elapsed_ms);
+                        self.last_key = Some(done.key);
+                        self.last_bundle = bundle.clone();
+                        self.result.put(bundle);
+                        self.set_state("失败");
+                    }
+                }
+            }
+            FetchOutcome::Legacy(bundle) => {
+                self.current = None;
+                self.busy.store(false, Ordering::Relaxed);
+                self.completed.fetch_add(1, Ordering::Relaxed);
+                self.record_source_stats(&done.request, Some(&bundle), done.elapsed_ms);
+                self.last_key = Some(done.key);
+                self.last_bundle = bundle.clone();
+                self.result.put(bundle);
+                self.set_state("旧管线完成");
+            }
+        }
+    }
+
+    fn payload_from_resolution(
+        &mut self,
+        track: &TrackKey,
+        resolution: Resolution,
+        req: &LyricsRequest,
+    ) -> Option<ResolvedPayload> {
+        if let Some(index) = self.cache.iter().position(|(key, _)| key == track) {
+            let entry = self.cache.remove(index).unwrap();
+            self.cache.push_back(entry.clone());
+            return Some(entry.1);
+        }
+        match resolution {
+            Resolution::Available(document) => {
+                let parsed = document_to_parsed((*document).clone());
+                let has_word_timing = parsed.has_word_timing;
+                Some(ResolvedPayload {
+                    source: None,
+                    score: 80,
+                    score_f32: 80.0,
+                    matched_title: req.title.clone(),
+                    lyrics: parsed.lyrics,
+                    translations: parsed.translations,
+                    romanizations: parsed.romanizations,
+                    format: Some(parsed.format),
+                    content: parsed.content,
+                    has_word_timing,
+                    line_decisions: parsed.line_report.decisions,
+                    duration_ms: req.duration_ms,
+                    netease_song_id: None,
+                    confirmed_no_lyrics: false,
+                    from_local: false,
+                })
+            }
+            Resolution::ConfirmedNoLyrics => Some(ResolvedPayload {
+                source: None,
+                score: 100,
+                score_f32: 100.0,
+                matched_title: req.title.clone(),
+                lyrics: Lyrics::default(),
+                translations: Vec::new(),
+                romanizations: Vec::new(),
+                format: None,
+                content: AfContent::ConfirmedNoLyrics,
+                has_word_timing: false,
+                line_decisions: Vec::new(),
+                duration_ms: req.duration_ms,
+                netease_song_id: None,
+                confirmed_no_lyrics: true,
+                from_local: false,
+            }),
+        }
+    }
+
+    /// 64 条 / 4MiB 有词 LRU（对应 AF `retrieval.rs` 的 `MAX_ENTRIES` / `MAX_CACHE_BYTES`）。
+    fn cache_payload(&mut self, track: &TrackKey, payload: &ResolvedPayload) {
+        if payload.confirmed_no_lyrics || payload.lyrics.lines.is_empty() {
+            return;
+        }
+        if let Some(index) = self.cache.iter().position(|(key, _)| key == track) {
+            self.cache.remove(index);
+        }
+        let bytes = payload_bytes(payload);
+        if bytes > MAX_CACHE_BYTES {
+            return;
+        }
+        self.cache.push_back((track.clone(), payload.clone()));
+        while self.cache.len() > MAX_CACHE_ENTRIES
+            || self
+                .cache
+                .iter()
+                .map(|(_, payload)| payload_bytes(payload))
+                .sum::<usize>()
+                > MAX_CACHE_BYTES
+        {
+            if self.cache.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+
+    fn record_source_stats(&self, req: &LyricsRequest, bundle: Option<&LyricsBundle>, elapsed_ms: u64) {
+        let source = bundle
+            .and_then(|bundle| bundle.source)
+            .or_else(|| LyricSource::from_aumid(&req.aumid));
+        let Some(source) = source else {
+            return;
+        };
+        let name = source.display_name();
+        let success = bundle.is_some_and(|bundle| bundle.has_lyrics() || bundle.no_lyrics_confirmed);
+        if let Ok(mut status) = self.status.lock() {
+            if let Some(stat) = status.sources.iter_mut().find(|stat| stat.source == name) {
+                stat.attempts = stat.attempts.saturating_add(1);
+                if success {
+                    stat.successes = stat.successes.saturating_add(1);
+                    stat.last_error = None;
+                } else {
+                    stat.failures = stat.failures.saturating_add(1);
+                    stat.last_error = Some("本次未取到歌词".into());
+                }
+                stat.last_latency_ms = elapsed_ms;
+                stat.last_reachable = elapsed_ms > 0;
+            } else {
+                status.sources.push(SourceStat {
+                    source: name.to_owned(),
+                    attempts: 1,
+                    successes: u32::from(success),
+                    failures: u32::from(!success),
+                    last_latency_ms: elapsed_ms,
+                    last_reachable: elapsed_ms > 0,
+                    last_error: (!success).then(|| "本次未取到歌词".into()),
+                });
+            }
+            if bundle.is_some_and(|bundle| bundle.has_lyrics()) {
+                status.last_source = Some(name.to_owned());
+            }
+        }
+    }
+}
+
+fn payload_bytes(payload: &ResolvedPayload) -> usize {
+    let lines = payload.lyrics.lines.iter().map(|line| {
+        line.text.capacity()
+            + line.translation.as_ref().map_or(0, String::capacity)
+            + line.romanization.as_ref().map_or(0, String::capacity)
+            + line.words.as_ref().map_or(0, |words| {
+                words.capacity() * size_of::<LrcWord>() + words.iter().map(|word| word.text.capacity()).sum::<usize>()
+            })
+    });
+    size_of::<ResolvedPayload>() + payload.lyrics.lines.capacity() * size_of::<LrcLine>() + lines.sum::<usize>() + 256
+}
+
+/// 把提取结果转回 AF `Resolution` 以进入 `Retrieval` 状态机/缓存。
+fn payload_to_resolution(payload: &ResolvedPayload) -> Option<Resolution> {
+    if payload.confirmed_no_lyrics {
+        return Some(Resolution::ConfirmedNoLyrics);
+    }
+    if payload.lyrics.lines.is_empty() {
+        return None;
+    }
+    let format = payload.format.unwrap_or(if payload.has_word_timing {
+        AfFormat::Yrc
+    } else {
+        AfFormat::Lrc
+    });
+    let lines: Vec<crate::af_lyrics::Line> = payload
+        .lyrics
+        .lines
+        .iter()
+        .map(|line| crate::af_lyrics::Line {
+            start_ms: line.start.as_millis() as u64,
+            end_ms: line.end.as_millis() as u64,
+            text: line.text.clone(),
+            translation: line.translation.clone(),
+            romanization: line.romanization.clone(),
+            words: line
+                .words
+                .as_ref()
+                .map(|words| {
+                    words
+                        .iter()
+                        .map(|word| crate::af_lyrics::Word {
+                            start_ms: word.start.as_millis() as u64,
+                            end_ms: word.end.as_millis() as u64,
+                            text: word.text.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            is_background: line.is_background,
+        })
+        .collect();
+    let document = AfDocument {
+        format,
+        content: payload.content,
+        lines,
+    };
+    Resolution::from_document(document)
+}
+
+fn failure_bundle(req: &LyricsRequest) -> LyricsBundle {
+    LyricsBundle {
+        duration_ms: req.duration_ms,
+        source: LyricSource::from_aumid(&req.aumid),
+        identity: req.identity(),
+        no_lyrics_confirmed: false,
+        provisional: false,
+        ..Default::default()
+    }
+}
+
+/// 把协调器载荷组装成主线程消费的 [`LyricsBundle`]（含繁简转换与可选临时标记）。
+fn finalize_bundle(
+    req: &LyricsRequest,
+    payload: ResolvedPayload,
+    converter: &SharedConverter,
+    provisional: bool,
+) -> LyricsBundle {
+    let mut lyrics = payload.lyrics;
+    let mut translations = payload.translations;
+    let romanizations = payload.romanizations;
+    if converter.direction().is_active() {
+        for line in &mut lyrics.lines {
+            line.text = converter.convert(&line.text);
+            if let Some(translation) = line.translation.as_mut() {
+                *translation = converter.convert(translation);
+            }
+            if let Some(words) = line.words.as_mut() {
+                for word in words {
+                    word.text = converter.convert(&word.text);
+                }
+            }
+        }
+        for translation in translations.iter_mut().flatten() {
+            *translation = converter.convert(translation);
+        }
+    }
+    LyricsBundle {
+        lyrics,
+        translations,
+        romanizations,
+        source: payload.source,
+        matched_title: payload.matched_title,
+        score: payload.score_f32,
+        duration_ms: payload.duration_ms,
+        identity: req.identity(),
+        no_lyrics_confirmed: payload.confirmed_no_lyrics,
+        line_decisions: payload.line_decisions,
+        content: payload.content,
+        has_word_timing: payload.has_word_timing,
+        format: payload.format,
+        provisional,
+    }
+}
+
+/// 工作线程主循环：控制线程只做非阻塞收发；真正取词在独立线程里跑，切曲时通过 `Ticket` 取消。
+#[allow(clippy::too_many_arguments)]
 fn run_loop(
     signal_rx: Receiver<()>,
     request: Arc<LatestSlot<LyricsRequest>>,
@@ -390,61 +1189,61 @@ fn run_loop(
     busy: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     converter: SharedConverter,
+    status: Arc<Mutex<WorkerStatus>>,
 ) {
-    // 建一个 2 worker 的 tokio runtime（§8.2 指定）。
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .thread_name("meowody-lyrics-io")
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::warn!("歌词 runtime 创建失败：{e}");
-            return;
-        }
+    let (done_tx, done_rx) = crossbeam_channel::unbounded::<FetchDone>();
+    let mut core = WorkerCore {
+        converter,
+        result,
+        completed,
+        busy,
+        status,
+        done_tx,
+        generation: 0,
+        current: None,
+        current_track: None,
+        retrieval: Retrieval::default(),
+        cache: VecDeque::new(),
+        last_key: None,
+        last_bundle: LyricsBundle::default(),
+        last_request: None,
+        retry_due: None,
+        attempts_since_success: 0,
+        started: Instant::now(),
     };
-    let _guard = rt.enter();
-
-    let mut last_key: Option<LyricsRequestKey> = None;
-    let mut last_bundle = LyricsBundle::default();
 
     while !shutdown.load(Ordering::Relaxed) {
-        // 等唤醒信号；超时只是用来周期性检查 shutdown 标志（不忙等）
-        match signal_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(()) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        while let Ok(done) = done_rx.try_recv() {
+            core.on_done(done);
         }
-        // 信号可能有多个（一次切歌发一次），但槽位只保留最新值 —— 这里直接取。
-        let Some(req) = request.take() else { continue };
-
-        let key = req.key();
-        match fetch_decision(&req, last_key.as_ref(), last_bundle.has_lyrics()) {
-            FetchDecision::Skip(reason) => {
-                tracing::debug!(reason, "跳过歌词检索");
-                last_key = Some(key);
-                last_bundle = LyricsBundle::default();
-                result.put(last_bundle.clone());
-                continue;
+        crossbeam_channel::select! {
+            recv(signal_rx) -> msg => {
+                if msg.is_err() {
+                    break;
+                }
             }
-            // 同一首歌不重复检索，但仍然把缓存的结果发一次（保证 UI 有内容）
-            FetchDecision::ReuseCached => {
-                result.put(last_bundle.clone());
-                continue;
+            recv(done_rx) -> msg => {
+                if let Ok(done) = msg {
+                    core.on_done(done);
+                }
             }
-            FetchDecision::Fetch => {}
+            default(Duration::from_millis(100)) => {}
         }
-
-        busy.store(true, Ordering::Relaxed);
-        let bundle = do_fetch(&req, &converter);
-        busy.store(false, Ordering::Relaxed);
-
-        completed.fetch_add(1, Ordering::Relaxed);
-        last_key = Some(key);
-        last_bundle = bundle.clone();
-        // 覆盖语义：主线程下次 `latest()` 一定拿到**最新**的一份。
-        result.put(bundle);
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        while let Ok(done) = done_rx.try_recv() {
+            core.on_done(done);
+        }
+        if let Some(req) = request.take() {
+            core.process_request(req);
+        }
+        if core.current.is_none() && core.retry_due.is_some_and(|due| Instant::now() >= due) {
+            core.retry_due = None;
+            if let Some(req) = core.last_request.clone() {
+                core.process_request(req);
+            }
+        }
     }
     tracing::debug!("歌词线程退出");
 }
@@ -515,7 +1314,7 @@ fn resolve_search_duration_ms(
     fetch_duration(matched_song_id).unwrap_or(request_duration_ms)
 }
 
-/// 真正做一次检索 + 转换。
+/// 旧版单源取词（`pipeline_v2 = false` 灰度回退路径，保留网易云三级端点链与确认无歌词定性）。
 fn do_fetch(req: &LyricsRequest, converter: &SharedConverter) -> LyricsBundle {
     let Some(source) = LyricSource::from_aumid(&req.aumid) else {
         // P2-25：`skip_reason()` 把 Apple Music / 酷狗 / 酷我归为「音乐类」放行，
@@ -552,9 +1351,6 @@ fn do_fetch(req: &LyricsRequest, converter: &SharedConverter) -> LyricsBundle {
                 lines = f.lyrics.lines.len(),
                 "歌词命中"
             );
-            // 标题+歌手搜索没有请求级 songId：命中候选自带网易云 id 时，
-            // 命中后顺手再查一次曲目详情把总时长补上。有请求级 songId 的路径
-            // 保持现状（上面已按它查过，这里不再重复查）。
             let duration_ms = resolve_search_duration_ms(
                 request_song_id,
                 source,
@@ -562,7 +1358,15 @@ fn do_fetch(req: &LyricsRequest, converter: &SharedConverter) -> LyricsBundle {
                 duration_ms,
                 crate::sources::fetch_duration_ms,
             );
-            // 繁简转换：只转主行与译文（音译是拉丁字母，不需要）
+            let has_word_timing = f
+                .lyrics
+                .lines
+                .iter()
+                .any(|line| line.words.as_ref().is_some_and(|words| !words.is_empty()));
+            let content = crate::document::classify_content(&f.lyrics);
+            let format = f
+                .format
+                .or(Some(if has_word_timing { AfFormat::Yrc } else { AfFormat::Lrc }));
             let mut bundle = LyricsBundle {
                 lyrics: f.lyrics,
                 translations: f.translations,
@@ -572,9 +1376,12 @@ fn do_fetch(req: &LyricsRequest, converter: &SharedConverter) -> LyricsBundle {
                 score: f.score,
                 duration_ms,
                 identity: req.identity(),
-                // 走到这里说明真拿到了歌词，当然不算「确认无歌词」。
                 no_lyrics_confirmed: false,
                 line_decisions: f.line_decisions,
+                content,
+                has_word_timing,
+                format,
+                provisional: false,
             };
             if converter.direction().is_active() {
                 for line in &mut bundle.lyrics.lines {
@@ -587,18 +1394,11 @@ fn do_fetch(req: &LyricsRequest, converter: &SharedConverter) -> LyricsBundle {
             bundle
         }
         Err(e) => {
-            // AC-5.7：静默降级。debug 级，不刷红字。
             tracing::debug!(source = source.display_name(), error = %e, "歌词检索无结果（静默降级）");
-            // 保留 source 信息便于诊断「哪个源失败」，但不带歌词
             LyricsBundle {
-                // 歌词没有，但时长仍然有效（见上面 `duration_ms` 的说明）。
                 duration_ms,
                 source: Some(source),
                 identity: req.identity(),
-                // 过滤后没有可显示行也可能是占位/署名载荷；只有 NoLyrics 才定性。
-                // **只有源站明确表态「这首没有歌词」才算定性**。
-                // 其余错误（网络、结构、匹配失败）都仍可能过一会儿成功，
-                // 主线程必须继续按间隔重试 —— 见 `SourceError::NoLyrics`。
                 no_lyrics_confirmed: matches!(e, crate::sources::SourceError::NoLyrics),
                 line_decisions: Vec::new(),
                 ..Default::default()
@@ -653,15 +1453,17 @@ mod tests {
             filter_credits: true,
             filter_placeholders: true,
             netease_song_id: None,
+            ..Default::default()
         }
     }
 
-    /// P2-25：`AppKind::Music` 但检索源未实现（Apple Music / 酷狗 / 酷我）时，
+    /// P2-25：`AppKind::Music` 但旧版单源路径没有对应检索源实现（Apple Music / 酷我）时，
     /// 必须定性为 `no_lyrics_confirmed=true`，避免主线程无限重试。
+    /// （歌词升级 L2 起酷狗/汽水已有来源；v2 管线对 Apple Music 曲目走通用四源检索。）
     #[test]
     fn unsupported_music_source_is_confirmed_no_lyrics() {
         let converter = crate::convert::shared(ChineseConversion::None);
-        for aumid in ["com.apple.Music", "Kugou.exe", "Kuwo.exe"] {
+        for aumid in ["com.apple.Music", "Kuwo.exe"] {
             let r = req(aumid);
             assert!(r.skip_reason().is_none(), "{aumid} 应归为音乐类放行");
             assert!(crate::sources::LyricSource::from_aumid(aumid).is_none());
@@ -670,6 +1472,15 @@ mod tests {
             assert!(b.no_lyrics_confirmed, "{aumid} 必须定性，避免主线程持续重试");
             assert_eq!(b.identity, r.identity());
         }
+        // 酷狗 / 汽水已接入四源注册表。
+        assert_eq!(
+            crate::sources::LyricSource::from_aumid("Kugou.exe"),
+            Some(LyricSource::Kugou)
+        );
+        assert_eq!(
+            crate::sources::LyricSource::from_aumid("SodaMusic.exe"),
+            Some(LyricSource::Soda)
+        );
     }
 
     // ---- 跳过判定（AC-5.2 / AC-NF7.4）----
@@ -994,5 +1805,87 @@ mod tests {
             Some(267_946)
         });
         assert_eq!(got, 267_946);
+    }
+
+    /// 歌词升级 L4：完全离线模式不联网，但仍从配置的本地歌词目录命中歌词。
+    #[test]
+    fn offline_mode_uses_local_library_without_network() {
+        let dir = std::env::temp_dir().join(format!("meowody-offline-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("周杰伦 - 晴天.lrc"),
+            "[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着\n",
+        )
+        .unwrap();
+        let Ok(mut w) = LyricsWorker::spawn(ChineseConversion::None) else {
+            return;
+        };
+        let h = w.handle().expect("handle");
+        let mut r = req("cloudmusic.exe");
+        r.offline = true;
+        r.local_dirs = vec![dir.to_string_lossy().into_owned()];
+        r.local_mode = LyricsLocalMode::FallbackOnly;
+        r.pipeline_v2 = true;
+        h.request(r);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(bundle) = h.latest()
+                && bundle.has_lyrics()
+            {
+                got = Some(bundle);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bundle = got.expect("离线模式应从本地歌词目录命中");
+        assert!(bundle.has_lyrics());
+        assert!(!bundle.provisional);
+        assert_eq!(bundle.lyrics.lines[0].text, "故事的小黄花");
+        assert_eq!(bundle.source, None, "本地歌词库命中没有在线来源");
+        w.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 歌词升级 L4：本地目录扫描能正确解码 GBK 与 UTF-16LE(BOM) 的 .lrc 文件。
+    #[test]
+    fn local_library_decodes_gbk_and_utf16_files() {
+        let dir = std::env::temp_dir().join(format!("meowody-local-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // GBK: "[00:01]你好世界"
+        let gbk: &[u8] = &[
+            0x5B, 0x30, 0x30, 0x3A, 0x30, 0x31, 0x5D, 0xC4, 0xE3, 0xBA, 0xC3, 0xCA, 0xC0, 0xBD, 0xE7,
+        ];
+        std::fs::write(dir.join("周杰伦 - 晴天.lrc"), gbk).unwrap();
+        // UTF-16LE + BOM: "周杰伦 - 稻香.lrc" 内容 "[00:02]稻香芬芳"
+        let utf16_text = "[00:02]稻香芬芳";
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        for unit in utf16_text.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(dir.join("周杰伦 - 稻香.lrc"), utf16).unwrap();
+
+        let options = crate::af_lyrics::ParseOptions {
+            title: Some("晴天"),
+            artist: Some("周杰伦"),
+            ..Default::default()
+        };
+        let found = crate::af_lyrics::local::search(std::slice::from_ref(&dir), options, || false)
+            .unwrap()
+            .expect("应找到 GBK 本地歌词");
+        assert_eq!(found.document.lines[0].text, "你好世界");
+
+        let options = crate::af_lyrics::ParseOptions {
+            title: Some("稻香"),
+            artist: Some("周杰伦"),
+            ..Default::default()
+        };
+        let found = crate::af_lyrics::local::search(std::slice::from_ref(&dir), options, || false)
+            .unwrap()
+            .expect("应找到 UTF-16LE 本地歌词");
+        assert_eq!(found.document.lines[0].text, "稻香芬芳");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,6 +30,7 @@ pub mod elog;
 pub mod elog_tail;
 pub mod elog_worker;
 pub mod gate;
+pub mod kugou;
 pub mod recovery;
 pub mod smtc;
 pub mod smtc_client;

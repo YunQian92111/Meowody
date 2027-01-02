@@ -97,6 +97,7 @@ async fn run() {
             title: String::new(),
             artist: String::new(),
             netease_song_id: Some(id.clone()),
+            ..Default::default()
         };
         match tokio::task::block_in_place(|| fetch_lyrics(LyricSource::Netease, &q)) {
             Ok(found) => {

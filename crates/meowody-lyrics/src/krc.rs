@@ -333,7 +333,7 @@ pub fn krc_to_lyrics(plain: &str) -> Lyrics {
             .map(|(s, e, t)| Word {
                 start: Duration::from_millis(*s),
                 end: Duration::from_millis(*e),
-                chars: t.chars().count().max(1),
+                text: t.clone(),
             })
             .collect();
         let header_end = k.start_ms.saturating_add(k.duration_ms);
@@ -359,6 +359,7 @@ pub fn krc_to_lyrics(plain: &str) -> Lyrics {
             end: Duration::from_millis(end_ms),
             text: k.text,
             words: words_field,
+            ..Default::default()
         });
     }
 
@@ -425,9 +426,9 @@ mod tests {
         let w = lyrics.lines[0].words.as_ref().expect("应有逐字");
         assert_eq!(w.len(), 3);
         // KRC 逐字段是**相对行首**的：绝对 = 1000 + 0/500/1000。
-        assert_eq!((w[0].start, w[0].end, w[0].chars), (ms(1000), ms(1500), 1));
-        assert_eq!((w[1].start, w[1].end, w[1].chars), (ms(1500), ms(2000), 1));
-        assert_eq!((w[2].start, w[2].end, w[2].chars), (ms(2000), ms(2500), 1));
+        assert_eq!((w[0].start, w[0].end, w[0].chars()), (ms(1000), ms(1500), 1));
+        assert_eq!((w[1].start, w[1].end, w[1].chars()), (ms(1500), ms(2000), 1));
+        assert_eq!((w[2].start, w[2].end, w[2].chars()), (ms(2000), ms(2500), 1));
         assert_eq!(lyrics.lines[1].start, ms(4000));
         assert_eq!(lyrics.lines[1].end, ms(5500));
         // 擦亮进度：1500ms 时第一行唱到「黑」的起点 ⇒ 1/3。

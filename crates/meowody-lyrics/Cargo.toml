@@ -32,3 +32,7 @@ crossbeam-channel = { workspace = true }
 # v0.4.x：QRC 解密（3DES + zlib）。只在 `qrc` 模块用。
 des = { workspace = true }
 flate2 = { workspace = true }
+# lyrics-upgrade L1：TTML / QRC XML 包装解析（AF-Desktop af-lyrics 同款依赖）。
+roxmltree = { workspace = true }
+# lyrics-upgrade L1：encoding.rs 用 Win32 MultiByteToWideChar 做 GBK/Big5/Shift-JIS 等代码页探测。
+windows = { workspace = true }

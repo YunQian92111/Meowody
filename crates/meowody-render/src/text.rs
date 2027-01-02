@@ -35,6 +35,9 @@ use glyphon::{Cache, Color, Resolution, TextArea, TextAtlas, TextBounds, TextRen
 use wgpu::{Device, MultisampleState, Queue, TextureFormat};
 
 use crate::color::Rgba8;
+use crate::lyric_view::{
+    GlyphEffectParams, GlyphPos, LyricColorInput, LyricColors, LyricEffectConfig, LyricFillStyle, LyricWordSpan,
+};
 use meowody_core::Rect;
 
 /// 一个要画的文字项。
@@ -148,6 +151,22 @@ pub struct TextItem {
     /// `set_text`（不把颜色烘进 `glyph.color`），绘制时按字符下标算光标、
     /// 在光标两侧的过渡带里按 1px 一列裁出多个 `TextArea` 做混色。
     pub karaoke_soft_em: f32,
+    /// 真实词段 / 字形级进度（L5）。
+    ///
+    /// `Some(spans)` 时逐字起止以这里的 `start_ms / end_ms` 为准（每段覆盖的字符区间
+    /// 由 [`crate::lyric_view::build_word_spans`] 生成）；此时 [`Self::lit_fraction`] 被忽略。
+    /// `None`（默认）= 走旧的整行比例路径；**没有逐字信息时绝不调用 `with_word_spans`**，
+    /// 绝不估算逐字时间。
+    pub word_spans: Option<Vec<LyricWordSpan>>,
+    /// 当前播放位置（毫秒，绝对时间轴）；只在 `word_spans` 有值时被消费。
+    pub playhead_ms: f64,
+    /// 逐字微动效配置（L5）。`None`（默认）= 关闭，既有渲染完全不变。
+    ///
+    /// 打开后需要同时有 `word_spans` 才会生效：`text.rs` 按每字的
+    /// `eval_glyph_effect` 结果做颜色 / alpha / 字内扫字裁剪调制；逐字微抬、缩放、
+    /// 模糊、辉光在 glyphon 排版结构下无法直接施加，由 [`crate::lyric_view::GlyphEffect`]
+    /// 返回供上层或后续 shader 使用。
+    pub lyric_effect: Option<LyricEffectConfig>,
     /// 字重（P0-C：白色系下唯一还能拉开层级的轴）。
     ///
     /// # 为什么需要它
@@ -226,6 +245,9 @@ impl TextItem {
             lit_fraction: None,
             lit_color,
             karaoke_soft_em: 0.0,
+            word_spans: None,
+            playhead_ms: 0.0,
+            lyric_effect: None,
             weight: Weight::NORMAL,
             edge_fade_px: 0.0,
             subpixel_offset: (0.0, 0.0),
@@ -302,6 +324,71 @@ impl TextItem {
         self
     }
 
+    /// 接入真实词段 / 字形级进度（L5）：每段的字符区间与毫秒起止 + 当前播放位置。
+    ///
+    /// - `spans` 为空 ⇒ 视作没有逐字信息（`word_spans = None`），保持旧行为；
+    /// - 传入后优先于 `lit_fraction`：硬切按真实段起止算每字进度，软擦亮按唱头
+    ///   在当前词段内的像素位置推进；`lit_fraction` 路径仍完整保留为兼容回退。
+    pub fn with_word_spans(mut self, spans: Vec<LyricWordSpan>, playhead_ms: f64) -> Self {
+        self.word_spans = if spans.is_empty() { None } else { Some(spans) };
+        self.playhead_ms = playhead_ms;
+        self
+    }
+
+    /// 是否有真实逐字信息（非空词段表）。
+    pub fn has_word_spans(&self) -> bool {
+        self.word_spans.as_ref().is_some_and(|spans| !spans.is_empty())
+    }
+
+    /// 是否带任何擦亮数据（逐字词段或旧的整行比例）。
+    pub fn has_karaoke(&self) -> bool {
+        self.has_word_spans() || self.lit_fraction.is_some()
+    }
+
+    /// 是否需要逐字符几何（软擦亮或「逐字微动效 + 词段」任意一条启用）。
+    pub fn needs_wipe_chars(&self) -> bool {
+        soft_feather_bucket(self.karaoke_soft_em) > 0 || (self.has_word_spans() && self.lyric_effect.is_some())
+    }
+
+    /// 打开逐字微动效（L5）。默认关闭；只有同时给出 `word_spans` 才会生效。
+    ///
+    /// 配置里的 `motion / word_glow / unsung_defocus / fill` 等轴详见
+    /// [`crate::lyric_view::LyricEffectConfig`]。`Sweep` 预设（默认）不含任何微抬/缩放/
+    /// 辉光/失焦，只按真实字形进度做逐字扫字与颜色调制。
+    pub fn with_lyric_effect(mut self, effect: LyricEffectConfig) -> Self {
+        self.lyric_effect = Some(effect);
+        self
+    }
+
+    /// 关闭逐字微动效（回到默认的仅擦亮路径）。
+    pub fn without_lyric_effect(mut self) -> Self {
+        self.lyric_effect = None;
+        self
+    }
+
+    /// 应用解析后的歌词调色板（自动对比度 / 高对比 / 自定义的解析结果来自
+    /// [`crate::lyric_view::resolve_lyric_colors`]）：`color = base`、`lit_color = highlight`。
+    pub fn with_lyric_colors(mut self, colors: LyricColors) -> Self {
+        self.color = colors.base;
+        self.lit_color = colors.highlight;
+        self
+    }
+
+    /// 自动对比度应用点（L5）：把主题输入直接解析成 `(highlight, base, glow)` 并写进
+    /// `lit_color` / `color`。高亮色相对 `input.surface` 至少 4.5:1（高对比模式取
+    /// `foreground`）；随后调用 `with_karaoke` 时 `lit_color` 已被高亮色占据。
+    pub fn with_resolved_lyric_colors(
+        mut self,
+        input: &LyricColorInput,
+        auto_color: bool,
+        high_contrast: bool,
+    ) -> Self {
+        let colors = crate::lyric_view::resolve_lyric_colors(input, auto_color, None, None, high_contrast);
+        self.color = colors.base;
+        self.lit_color = colors.highlight;
+        self
+    }
+
     /// 设置右缘渐隐带宽（物理像素）。
     ///
     /// 非有限值或 `<= 0` 视为关闭（`0.0`）—— 渐隐带算不出来时宁可整行硬裁，
@@ -337,6 +424,21 @@ impl TextItem {
     /// 时一个字都不亮，观感上像卡住了。软路径不看这个切点（它按
     /// `exact = char_count × progress` 的连续下标推进）。
     pub fn karaoke_split(&self) -> Option<usize> {
+        // L5：真实逐字词段优先（按段起止算每字进度；没有逐字信息时绝不走这里）。
+        if let Some(spans) = self.word_spans.as_deref().filter(|spans| !spans.is_empty()) {
+            let total = self.text.chars().filter(|c| *c != '\n' && *c != '\r').count();
+            if total == 0 {
+                return None;
+            }
+            let progress = crate::lyric_view::char_lit_progress_by_count(total, spans, self.playhead_ms);
+            // 硬切是整字边界：只要有任意进度 (> 0) 就点亮该字（与旧 ceil 口径一致）。
+            // 逐字时间段顺序递增，被点亮的字天然是前缀。
+            let lit = progress.iter().take_while(|p| **p > 0.0).count().min(total);
+            if lit == 0 {
+                return Some(0);
+            }
+            return Some(logical_char_byte_offset(&self.text, lit));
+        }
         let f = self.lit_fraction?;
         let total = self.text.chars().count();
         if total == 0 {
@@ -563,6 +665,12 @@ struct LayoutKey {
     /// 羽化宽度本身不影响字形位置，进键只是按需求区分软模式与不同过渡带；
     /// 量化到 0.001em 避免同一个风格的浮点尾数造出两条缓存。
     soft_feather: u16,
+    /// L5：排版时是否必须建立逐字符几何（`wipe_chars`）。
+    ///
+    /// `true` = 软擦亮或「逐字微动效 + 词段」；这类条目的 Buffer 用无色 `set_text`
+    /// 排版（`glyph.color` 全空），颜色逐帧由 `default_color` 传入。`false` = 旧的
+    /// 硬切/普通路径。进键避免「先排了无色 buffer」与「带颜色烘焙的 buffer」互串。
+    needs_wipe: bool,
     /// 逐字擦亮的切点（`karaoke_split()` 给的**字节偏移**，无擦亮时 0）。
     ///
     /// # 为什么必须在键里（真机缺陷，用户 2026-12-11「逐字擦亮没整好」）
@@ -811,8 +919,11 @@ impl TextLayer {
                 single_line: item.single_line,
                 vertical: item.vertical,
                 soft_feather: soft_bucket,
+                // L5：逐字微动效需要逐字符几何（即使没用软擦亮）；进键避免命中
+                // 没有 wipe_chars 的旧缓存条目。
+                needs_wipe: item.needs_wipe_chars(),
                 lit_split: if soft { 0 } else { item.karaoke_split().unwrap_or(0) },
-                lit_colors: if !soft && item.lit_fraction.is_some() {
+                lit_colors: if !soft && item.has_karaoke() {
                     pack_colors(item.color, item.lit_color)
                 } else {
                     0
@@ -845,6 +956,10 @@ impl TextLayer {
                 scroll_px: item.scroll_px,
                 lit_color: item.lit_color,
                 lit_fraction: item.lit_fraction,
+                word_spans: item.word_spans.clone(),
+                playback_ms: item.playhead_ms,
+                lyric_effect: item.lyric_effect,
+                has_karaoke: item.has_karaoke(),
                 font_px: item.font_px,
                 soft_em: sanitize_soft_em(item.karaoke_soft_em),
                 subpixel: item.subpixel_offset,
@@ -886,9 +1001,10 @@ impl TextLayer {
             };
             let scroll_px = p.scroll_px.clamp(0.0, max_scroll);
             let step = if e.column_w > 0.0 { e.column_w } else { 0.0 };
-            // 软擦亮只在「真的带逐字进度」时生效；`soft > 0` 但 `lit_fraction == None`
-            // 与普通文字完全一样（整项 `color`）。
-            let soft = p.soft_em > 0.0 && p.lit_fraction.is_some();
+            // 有没有真实词段（L5）：空 Vec 视作无逐字信息。
+            let has_word_spans = p.word_spans.as_ref().is_some_and(|spans| !spans.is_empty());
+            // 软擦亮只在「真的带擦亮数据」时生效（`lit_fraction` 或真实词段）。
+            let soft = p.soft_em > 0.0 && p.has_karaoke;
             for (i, buffer) in e.buffers.iter().enumerate() {
                 let base = PreparedArea {
                     buffer,
@@ -909,11 +1025,117 @@ impl TextLayer {
                     clip_flow: None,
                     subpixel: p.subpixel,
                 };
+                // ---- L5：逐字微动效路径 ----
+                //
+                // 只在「有真实词段 + 打开 lyric_effect」时启用（默认关闭 ⇒ 既有
+                // 测试与渲染完全不变）。glyphon 不能逐字缩放/位移/模糊/发光，所以
+                // 这里只消费 `eval_glyph_effect` 的颜色、alpha 与字内扫字范围：
+                // 每个逻辑字符按真实进度算两层（基础层 + 高亮层），用 `clip_flow`
+                // 把同一个 buffer 沿流动轴切成逐字条带。微抬 `lift_px` / 缩放 `scale` /
+                // 失焦 `blur_px` / 辉光由纯函数返回，留给上层或未来 shader。
+                if has_word_spans
+                    && !e.wipe_chars.is_empty()
+                    && let (Some(spans), Some(effect_cfg)) = (p.word_spans.as_deref(), p.lyric_effect)
+                {
+                    let wipe = &e.wipe_chars;
+                    let glyphs: Vec<GlyphPos> = wipe
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, w)| GlyphPos::new(ci, w.start, w.len))
+                        .collect();
+                    let width = wipe.iter().map(|w| w.end()).fold(0.0f32, f32::max);
+                    let origin = if e.vertical { base.top() } else { base.left() };
+                    let bounds = rotated_bounds(
+                        base.clip_rect.unwrap_or(base.item_rect),
+                        base.rotation_deg,
+                        self.width,
+                        self.height,
+                    );
+                    let (flow_lo, flow_hi) = if e.vertical {
+                        (bounds.1, bounds.3)
+                    } else {
+                        (bounds.0, bounds.2)
+                    };
+                    if width > 0.0 && flow_hi > flow_lo {
+                        let params = GlyphEffectParams::for_item(effect_cfg, p.lit_color, p.color);
+                        for (ci, w) in wipe.iter().enumerate() {
+                            let (glyph_p, word_p) =
+                                crate::lyric_view::eval_glyph_progress(width, &glyphs, ci, spans, p.playback_ms);
+                            let eff = crate::lyric_view::eval_glyph_effect(glyph_p, word_p, &params);
+                            let char_lo = origin + w.start;
+                            let char_hi = origin + w.end();
+                            let lo = (char_lo.floor() as i32).max(flow_lo);
+                            let hi = (char_hi.ceil() as i32).min(flow_hi);
+                            if hi <= lo {
+                                continue;
+                            }
+                            // 基础层（未唱）：在亮点之前/整段 WordFade 的底色层。
+                            if eff.draw_base {
+                                areas.push(PreparedArea {
+                                    color: eff.base_color,
+                                    clip_flow: Some((lo, hi)),
+                                    ..base
+                                });
+                            }
+                            if !eff.draw_highlight {
+                                continue;
+                            }
+                            match effect_cfg.fill {
+                                LyricFillStyle::WordFade => {
+                                    // 单层混色：整字一个颜色，不裁剪。
+                                    areas.push(PreparedArea {
+                                        color: eff.highlight_color,
+                                        clip_flow: Some((lo, hi)),
+                                        ..base
+                                    });
+                                }
+                                LyricFillStyle::SharpSweep => {
+                                    let sweep_hi = if eff.progress >= 0.999 {
+                                        hi
+                                    } else {
+                                        ((char_lo + w.len * eff.progress).ceil() as i32).clamp(lo, hi)
+                                    };
+                                    if sweep_hi > lo {
+                                        areas.push(PreparedArea {
+                                            color: eff.highlight_color,
+                                            clip_flow: Some((lo, sweep_hi)),
+                                            ..base
+                                        });
+                                    }
+                                }
+                                LyricFillStyle::SoftFeather => {
+                                    if eff.progress >= 0.999 {
+                                        areas.push(PreparedArea {
+                                            color: eff.highlight_color,
+                                            clip_flow: Some((lo, hi)),
+                                            ..base
+                                        });
+                                    } else {
+                                        let band = (w.len * eff.sweep_feather.max(0.0)).max(1.0);
+                                        let cursor = char_lo + w.len * eff.progress;
+                                        let rest = eff.highlight_color.with_alpha(0);
+                                        for (slo, shi, sc) in
+                                            wipe_segments(lo, hi, cursor, band, eff.highlight_color, rest)
+                                        {
+                                            if sc.a > 0 {
+                                                areas.push(PreparedArea {
+                                                    color: sc,
+                                                    clip_flow: Some((slo, shi)),
+                                                    ..base
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if !soft {
                     areas.push(base);
                     continue;
                 }
-                let progress = sanitize_progress(p.lit_fraction.unwrap_or(0.0));
                 // 软擦亮的流动轴范围也必须按**可见窗口**算：顶部被裁掉的那一格
                 // 若用完整排版矩形当界，就会把已经滚出槽外的像素也算进渐变区间。
                 let bounds = rotated_bounds(
@@ -929,6 +1151,55 @@ impl TextLayer {
                 } else {
                     (bounds.0, bounds.2)
                 };
+                // 光标在 TextArea 坐标系里的位置：排版原点 + 缓冲内的字形偏移。
+                // 对齐与滚动已经由 `left()` / `top()` 吃进去了，所以软擦亮的
+                // 分列自然与既有布局同源。
+                let origin = if e.vertical { base.top() } else { base.left() };
+                // ---- L5：真实词段 / 字形级进度优先 ----
+                //
+                // `word_playhead_x` 用真实段起止与逐字符几何算唱头位置：某段唱到
+                // 一半时唱头落在该段的像素区间内；段与段之间的空档停在已唱完段末端。
+                let spans_for_wipe = p.word_spans.as_deref().filter(|spans| !spans.is_empty());
+                let word_cursor = spans_for_wipe.and_then(|spans| {
+                    let ranges: Vec<(f32, f32)> = e.wipe_chars.iter().map(|w| (w.start, w.end())).collect();
+                    crate::lyric_view::word_playhead_x(&ranges, spans, p.playback_ms).map(|c| origin + c)
+                });
+                let (cursor, progress) = match word_cursor {
+                    Some(c) => {
+                        let first_start = e.wipe_chars.first().map_or(0.0, |w| w.start);
+                        let last_end = e.wipe_chars.iter().map(|w| w.end()).fold(0.0f32, f32::max);
+                        // 这里只用端点状态决定「整行未唱 / 整行已唱」；中间态一律走
+                        // `wipe_segments` 用真实唱头坐标。
+                        let state = if last_end > first_start && c >= origin + last_end {
+                            1.0
+                        } else if c <= origin + first_start {
+                            0.0
+                        } else {
+                            0.5
+                        };
+                        (c, state)
+                    }
+                    None => {
+                        // 无逐字信息：旧的整行 `lit_fraction` 比例路径原样保留。
+                        let progress = sanitize_progress(p.lit_fraction.unwrap_or(0.0));
+                        if progress <= 0.0 {
+                            areas.push(PreparedArea { color: p.color, ..base });
+                            continue;
+                        }
+                        if progress >= 1.0 {
+                            areas.push(PreparedArea {
+                                color: p.lit_color,
+                                ..base
+                            });
+                            continue;
+                        }
+                        let Some(cursor_layout) = soft_cursor(&e.wipe_chars, progress) else {
+                            areas.push(PreparedArea { color: p.color, ..base });
+                            continue;
+                        };
+                        (origin + cursor_layout, progress)
+                    }
+                };
                 // 两端：整项一个颜色，**不留残余的半透明边**（哪怕光标就在端点）。
                 if progress <= 0.0 {
                     areas.push(PreparedArea { color: p.color, ..base });
@@ -941,19 +1212,9 @@ impl TextLayer {
                     });
                     continue;
                 }
-                // 中间进度：按字符下标算光标（不是按宽度比例）。
-                let Some(cursor_layout) = soft_cursor(&e.wipe_chars, progress) else {
-                    areas.push(PreparedArea { color: p.color, ..base });
-                    continue;
-                };
                 if flow_hi <= flow_lo {
                     continue;
                 }
-                // 光标在 TextArea 坐标系里的位置：排版原点 + 缓冲内的字形偏移。
-                // 对齐与滚动已经由 `left()` / `top()` 吃进去了，所以软擦亮的
-                // 分列自然与既有布局同源。
-                let origin = if e.vertical { base.top() } else { base.left() };
-                let cursor = origin + cursor_layout;
                 let band = (p.font_px * p.soft_em).max(1.0);
                 for (lo, hi, color) in wipe_segments(flow_lo, flow_hi, cursor, band, p.lit_color, p.color) {
                     areas.push(PreparedArea {
@@ -1099,7 +1360,8 @@ impl TextLayer {
         // 已 ceil 到整字符 ⇒ 同一个字符内多帧键不变、仍命中缓存，排版频率从 20 Hz
         // 降到「每跨一个字符一次」（约 2–5 Hz），既修了冻结又没退化成每帧重排。
         // 见 `LayoutKey::lit_split` 的注释与 `tests/karaoke_frames.rs`。
-        let soft = soft_feather_bucket(item.karaoke_soft_em) > 0;
+        // L5：逐字微动效同样需要无色的 buffer 与逐字符几何（即使没用软擦亮）。
+        let colorless = item.needs_wipe_chars();
         let attrs = attrs_for(&text, item.weight);
         // 只有**两个**分支，边界由 `split_at` 自己兜住：
         //
@@ -1118,8 +1380,8 @@ impl TextLayer {
         // 后来我又加了一条专门的「全亮」分支，证伪时发现**它也删得掉**
         // （`split_at(len)` 的效果一样）—— 于是收回到现在这两条。
         // 记在这里是因为「边界看起来需要特判」是很容易复发的直觉。
-        if soft {
-            // 软擦亮：排版必须是**无色**的（`glyph.color` 全空），颜色才能在
+        if colorless {
+            // 软擦亮 / 逐字微动效：排版必须是**无色**的（`glyph.color` 全空），颜色才能在
             // 绘制时逐列通过 `default_color` 传入。若这里沿用 rich-text，颜色
             // 会被烘进缓存，而缓存键不能含逐帧 progress ⇒ 颜色冻在某一帧。
             buffer.set_text(&text, &attrs, Shaping::Advanced, None);
@@ -1151,9 +1413,9 @@ impl TextLayer {
         } else {
             measure_buffer_width(&buffer, max_w)
         };
-        // 逐字符几何只在软模式下需要：用真实 shaping 出来的字形位置
+        // 逐字符几何只在需要时建立：用真实 shaping 出来的字形位置
         // （`LayoutGlyph::x/w/start/end`）建立「字符下标 → 流动轴区间」。
-        let wipe_chars = if soft {
+        let wipe_chars = if colorless {
             build_wipe_chars(&buffer, &text, false)
         } else {
             Vec::new()
@@ -1259,8 +1521,8 @@ impl TextLayer {
 
         // 软擦亮：竖排的流动轴是 y，每个字占一行；逐字符几何取
         // `run.line_top..run.line_top + run.line_height`（见 `build_wipe_chars`）。
-        let soft = soft_feather_bucket(item.karaoke_soft_em) > 0;
-        let wipe_chars = if soft {
+        let needs_wipe = item.needs_wipe_chars();
+        let wipe_chars = if needs_wipe {
             let mut logical: String = shown.iter().collect();
             if with_ellipsis {
                 logical.push('…');
@@ -1343,6 +1605,14 @@ struct PendingArea {
     scroll_px: f32,
     lit_color: Rgba8,
     lit_fraction: Option<f32>,
+    /// L5：真实词段 / 字形级进度（空 ⇒ 走旧的 `lit_fraction` 路径）。
+    word_spans: Option<Vec<LyricWordSpan>>,
+    /// 当前播放位置（毫秒）。
+    playback_ms: f64,
+    /// L5：逐字微动效配置（`None` = 关闭）。
+    lyric_effect: Option<LyricEffectConfig>,
+    /// 是否带任何擦亮数据（`lit_fraction` 或非空 `word_spans`）。
+    has_karaoke: bool,
     font_px: f32,
     /// 已清洗的羽化宽度（em 比例，0 = 硬切/无擦亮）。
     soft_em: f32,
@@ -1599,6 +1869,27 @@ fn sanitize_progress(fraction: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// 逻辑字符下标（不含 `\n` / `\r`）→ 原文本的字节偏移。
+///
+/// `logical_index >= 逻辑字符数` 时返回 `text.len()`；`logical_index == 0` 返回 0
+/// （包含开头的换行符，rich-text 的第一个 span 为空串之外的换行不会变色）。
+fn logical_char_byte_offset(text: &str, logical_index: usize) -> usize {
+    if logical_index == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        if count == logical_index {
+            return byte;
+        }
+        count += 1;
+    }
+    text.len()
 }
 
 /// 一个字符沿擦亮流动轴的排版坐标区间（横排是 x，竖排是 y）。
@@ -2440,6 +2731,166 @@ mod tests {
         assert_eq!(it.karaoke_split(), Some(12), "7 字 × 0.5 = 3.5 ⇒ ceil 4 个字 ⇒ 字节 12");
     }
 
+    // ---- L5：真实词段 / 字形级进度 / 微动效 / 自动对比度 ----
+
+    fn four_char_spans() -> Vec<LyricWordSpan> {
+        vec![
+            LyricWordSpan::new(0, 2, 1000.0, 2000.0),
+            LyricWordSpan::new(2, 4, 3000.0, 4000.0),
+        ]
+    }
+
+    #[test]
+    fn l5_new_fields_default_to_off() {
+        let plain = item("abcd");
+        assert_eq!(plain.word_spans, None);
+        assert_eq!(plain.playhead_ms, 0.0);
+        assert_eq!(plain.lyric_effect, None);
+        assert!(!plain.has_word_spans());
+        assert!(!plain.has_karaoke());
+        assert!(!plain.needs_wipe_chars());
+    }
+
+    /// 硬切切点按真实词段起止推进：每段的段内进度由段时长线性决定，
+    /// 绝不再用「整行字数 × 单一比例」。
+    #[test]
+    fn l5_karaoke_split_follows_word_span_timing() {
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 500.0).karaoke_split(),
+            Some(0)
+        );
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 1500.0).karaoke_split(),
+            Some(1)
+        );
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 1750.0).karaoke_split(),
+            Some(2)
+        );
+        // 词间空档（第一段已完、第二段未开始）停在第一段末尾
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 2500.0).karaoke_split(),
+            Some(2)
+        );
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 3500.0).karaoke_split(),
+            Some(3)
+        );
+        // 3750ms：第 4 个字已开始（progress 0.5 > 0），整字硬切口径下点亮 4 个字
+        // （与旧 `ceil(字数 × 比例)` 一致）
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 3750.0).karaoke_split(),
+            Some(4)
+        );
+        assert_eq!(
+            item("abcd").with_word_spans(four_char_spans(), 5000.0).karaoke_split(),
+            Some(4)
+        );
+        // 非有限播放位置 ⇒ 全亮（AF eval 口径）
+        assert_eq!(
+            item("abcd")
+                .with_word_spans(four_char_spans(), f64::NAN)
+                .karaoke_split(),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn l5_word_spans_take_precedence_over_lit_fraction() {
+        let it = item("abcd")
+            .with_karaoke(0.0, Rgba8::BLACK)
+            .with_word_spans(four_char_spans(), 3500.0);
+        assert_eq!(it.karaoke_split(), Some(3), "word spans 优先于整行比例");
+        // 空词段 = 没有逐字信息：回退旧比例路径
+        let it = item("abcd")
+            .with_karaoke(0.5, Rgba8::BLACK)
+            .with_word_spans(Vec::new(), 0.0);
+        assert_eq!(it.word_spans, None);
+        assert_eq!(it.karaoke_split(), Some(2));
+        assert!(it.has_karaoke());
+        // 旧路径逐字行为不变
+        assert_eq!(item("abcd").with_karaoke(0.25, Rgba8::BLACK).karaoke_split(), Some(1));
+    }
+
+    #[test]
+    fn l5_karaoke_split_maps_logical_chars_to_bytes() {
+        // 文本含 \n：逻辑字符 "abcd"；点亮前 3 个字后，切点在第 4 个逻辑字 'd'（"a\nbc" = 4 字节）
+        let it = item("a\nbcd").with_word_spans(four_char_spans(), 3500.0);
+        let byte = it.karaoke_split().unwrap();
+        assert_eq!(byte, 4);
+        assert!("a\nbcd".is_char_boundary(byte));
+        // 多字节汉字：第 2 个字（'世'）的字节偏移 6
+        let spans = vec![
+            LyricWordSpan::new(0, 2, 0.0, 100.0),
+            LyricWordSpan::new(2, 4, 100.0, 200.0),
+        ];
+        let it = item("你好世界").with_word_spans(spans, 100.0);
+        assert_eq!(it.karaoke_split(), Some(6));
+        assert!("你好世界".is_char_boundary(6));
+    }
+
+    #[test]
+    fn l5_has_karaoke_and_needs_wipe_chars_gate_new_paths() {
+        assert!(
+            item("abcd")
+                .with_karaoke(0.5, Rgba8::WHITE)
+                .with_karaoke_soft(0.1)
+                .needs_wipe_chars()
+        );
+        let effect = LyricEffectConfig::default();
+        // 逐字微动效需要「词段 + 效果」同时成立；缺一都不启用
+        assert!(!item("abcd").with_lyric_effect(effect).needs_wipe_chars());
+        assert!(
+            !item("abcd")
+                .with_word_spans(four_char_spans(), 1500.0)
+                .needs_wipe_chars()
+        );
+        let on = item("abcd")
+            .with_word_spans(four_char_spans(), 1500.0)
+            .with_lyric_effect(effect);
+        assert!(on.needs_wipe_chars());
+        assert!(on.has_word_spans());
+        // without 回到关闭，逐字擦亮仍不受影响
+        let off = on.without_lyric_effect();
+        assert_eq!(off.lyric_effect, None);
+        assert!(!off.needs_wipe_chars());
+        assert!(off.has_karaoke());
+    }
+
+    /// 自动对比度应用点：`with_resolved_lyric_colors` 写入 `color = base`、
+    /// `lit_color = highlight`，高亮对槽背景 ≥ 4.5:1。
+    #[test]
+    fn l5_lyric_colors_application_points() {
+        let input = LyricColorInput {
+            surface: Rgba8::rgb(0x1B, 0x1B, 0x1F),
+            foreground: Rgba8::WHITE,
+            accent: Rgba8::rgb(0x20, 0x20, 0x20),
+            muted: Rgba8::rgb(0xB0, 0xB0, 0xB0),
+            dark: true,
+        };
+        let it = item("abcd").with_resolved_lyric_colors(&input, true, false);
+        assert_eq!(it.color, input.muted);
+        assert_eq!(it.lit_color, Rgba8::rgb(144, 144, 144));
+        assert!(crate::lyric_view::contrast_ratio(it.lit_color, input.surface) >= 4.5);
+
+        let it = item("abcd").with_lyric_colors(LyricColors {
+            highlight: Rgba8::rgb(1, 2, 3),
+            base: Rgba8::rgb(4, 5, 6),
+            glow: Rgba8::WHITE,
+        });
+        assert_eq!(it.lit_color, Rgba8::rgb(1, 2, 3));
+        assert_eq!(it.color, Rgba8::rgb(4, 5, 6));
+    }
+
+    #[test]
+    fn l5_logical_char_byte_offset_helper() {
+        assert_eq!(logical_char_byte_offset("abcd", 0), 0);
+        assert_eq!(logical_char_byte_offset("abcd", 2), 2);
+        assert_eq!(logical_char_byte_offset("abcd", 9), 4);
+        assert_eq!(logical_char_byte_offset("a\nbc", 2), 3);
+        assert_eq!(logical_char_byte_offset("你好", 1), 3);
+    }
+
     // ---- batch 3：软逐字擦亮 / 连续对齐 ----
 
     fn near(a: f32, b: f32) -> bool {
@@ -2673,6 +3124,7 @@ mod tests {
             single_line: false,
             vertical: false,
             soft_feather: 0,
+            needs_wipe: false,
             lit_split: 0,
             lit_colors: 0,
             weight_key: Weight::NORMAL.0,
@@ -2719,6 +3171,7 @@ mod tests {
             single_line: true,
             vertical: false,
             soft_feather: 0,
+            needs_wipe: false,
             lit_split: 0,
             lit_colors: 0,
             weight_key: Weight::NORMAL.0,

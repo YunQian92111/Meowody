@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// 歌词升级 L1：Word 数据模型（携带真实文本与起止）与 Line 的 is_background/内嵌译音容器
+// 改编自 af-desktop/AF-Desktop commit 4551aff 的 crates/af-lyrics/src/lib.rs（GPL-3.0-only）；
+// LRC 逐字符状态机仍源自 Lyricify-Lyrics-Helper（Apache-2.0）。
 //! LRC 解析器：逐字符状态机。
 //!
 //! 算法移植自 `WXRIW/Lyricify-Lyrics-Helper`（Apache-2.0）的 `Parsers/LrcParser.cs`。
@@ -30,25 +33,39 @@ pub use crate::line_filter::{
     is_instrumental_prompt,
 };
 
-/// 一行歌词里的一段逐字时间（v0.4 起；只有网易云 YRC 能给）。
+/// 一行歌词里的一段逐字时间（v0.4 起；YRC/QRC/KRC/TTML 等逐字源均产出）。
 ///
-/// `chars` 是这一段对应的**字符数**（按 `char` 数，不是字节数）：渲染层要按它
-/// 把这一段的擦亮进度摊到「几个字」上。YRC 里一段可以是多字符（实测有
-/// `(73190,..)hoho`），所以不能假设恒等于 1。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// 歌词升级 L1 起由「字符数」扩为携带**真实文本**与真实起止（AF-Desktop
+/// `Word { start_ms, end_ms, text }` 的等价模型）：一段可以覆盖多个字符
+/// （实测有 `(73190,..)hoho`），渲染层按 `text` 的字符数把擦亮进度摊开。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Word {
     /// 这一段开始（绝对时间，已做过时间轴归一化）。
     pub start: Duration,
     /// 这一段结束（绝对时间）。恒 `> start`，零长/反向的在挂载时已被丢掉。
     pub end: Duration,
-    /// 这一段覆盖多少个字符。
-    pub chars: usize,
+    /// 这一段覆盖的真实文本。
+    pub text: String,
 }
 
 impl Word {
     /// 持续时间（`end - start`，恒非零）。
     pub fn duration(&self) -> Duration {
         self.end.saturating_sub(self.start)
+    }
+
+    /// 这一段覆盖的字符数（按 `char` 数，不是字节数）。
+    pub fn chars(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// 构造一段逐字。
+    pub fn new(start: Duration, end: Duration, text: impl Into<String>) -> Self {
+        Self {
+            start,
+            end,
+            text: text.into(),
+        }
     }
 }
 
@@ -80,6 +97,12 @@ pub struct Line {
     /// 不变式：`words.is_some()` ⇔ 这一行的 `end` 是**显式**的（来自 YRC 行头部的
     /// 行时长，四级回落的第 1 级）。挂载逐字的代码同时写 `end`，两者不会分叉。
     pub words: Option<Vec<Word>>,
+    /// 背景人声行（TTML `<span>` / 和声标记）：渲染层可弱化显示。
+    pub is_background: bool,
+    /// 内嵌译文（KRC `[language:1]`、TTML `<head>` 译文、同时间戳双语 LRC）。
+    pub translation: Option<String>,
+    /// 内嵌音译（KRC `[language:0]`、TTML `<head>` 音译、QQ QRC 罗马音）。
+    pub romanization: Option<String>,
 }
 
 impl Line {
@@ -91,6 +114,16 @@ impl Line {
     /// 这一行的结束时间是否来自「显式行时长」（而不是回落）。
     pub fn has_explicit_end(&self) -> bool {
         self.words.is_some()
+    }
+
+    /// 这一行内嵌的译文（没有则 `None`）。
+    pub fn translation_text(&self) -> Option<&str> {
+        self.translation.as_deref()
+    }
+
+    /// 这一行内嵌的音译（没有则 `None`）。
+    pub fn romanization_text(&self) -> Option<&str> {
+        self.romanization.as_deref()
     }
 }
 
@@ -275,7 +308,7 @@ impl Lyrics {
         if words.is_empty() {
             return None;
         }
-        let total: usize = words.iter().map(|w| w.chars).sum();
+        let total: usize = words.iter().map(Word::chars).sum();
         if total == 0 {
             return None;
         }
@@ -283,13 +316,13 @@ impl Lyrics {
         for w in words {
             if at >= w.end {
                 // 这一段整个唱完了
-                lit += w.chars;
+                lit += w.chars();
             } else if at > w.start {
                 // 正在唱：按段时间线性摊到这个段的字符上
                 let span = w.end.saturating_sub(w.start).as_secs_f64();
                 let done = at.saturating_sub(w.start).as_secs_f64();
                 let f = if span > 0.0 { (done / span).clamp(0.0, 1.0) } else { 1.0 };
-                return Some(((lit as f64 + f * w.chars as f64) / total as f64) as f32);
+                return Some(((lit as f64 + f * w.chars() as f64) / total as f64) as f32);
             } else {
                 // 还没唱到这一段
                 break;
@@ -565,7 +598,7 @@ fn parse_yrc_internal(input: &str) -> Lyrics {
             .map(|(s, e, t)| Word {
                 start: s,
                 end: e,
-                chars: t.chars().count().max(1),
+                text: t,
             })
             .collect();
         if words.is_empty() {
@@ -582,26 +615,38 @@ fn parse_yrc_internal(input: &str) -> Lyrics {
                 end: Duration::from_millis(end_ms),
                 text,
                 words: Some(Vec::new()),
+                ..Default::default()
             });
             continue;
         }
-        // 丢掉零长/反向的段（源站偶有），但要**保持字符数不丢**：
-        // 丢一段就会让擦亮少几个字，所以把它的 `chars` 并到前一段。
+        // 丢掉零长/反向的段（源站偶有），但要**保持文本不丢**：
+        // 丢一段就会让擦亮少几个字，所以把它的文字并到前一段（行首则并到下一段）。
         let mut merged: Vec<Word> = Vec::with_capacity(words.len());
+        let mut pending_prefix = String::new();
         for w in words.drain(..) {
             if w.end <= w.start {
                 if let Some(prev) = merged.last_mut() {
-                    prev.chars += w.chars;
+                    prev.text.push_str(&w.text);
+                } else {
+                    pending_prefix.push_str(&w.text);
                 }
                 continue;
             }
-            merged.push(w);
+            if pending_prefix.is_empty() {
+                merged.push(w);
+            } else {
+                let mut w = w;
+                w.text.insert_str(0, &pending_prefix);
+                pending_prefix.clear();
+                merged.push(w);
+            }
         }
         out.lines.push(Line {
             start: Duration::from_millis(start_ms),
             end: Duration::from_millis(end_ms),
             text,
             words: if merged.is_empty() { None } else { Some(merged) },
+            ..Default::default()
         });
     }
 
@@ -734,6 +779,7 @@ fn parse_internal(input: &str) -> Lyrics {
                 end: s,
                 text: t.clone(),
                 words: None,
+                ..Default::default()
             });
         }
         stamps.clear();
@@ -1189,6 +1235,7 @@ mod tests {
                 end: std::time::Duration::ZERO,
                 text: "作词 : 张三".into(),
                 words: None,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -1252,12 +1299,14 @@ mod tests {
                     end: Duration::from_secs(1),
                     text: "作词 : 张三".into(),
                     words: None,
+                    ..Default::default()
                 },
                 Line {
                     start: Duration::from_secs(1),
                     end: Duration::from_secs(5),
                     text: "这是真歌词".into(),
                     words: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -1645,7 +1694,7 @@ mod tests {
         l.lines[0].words = Some(vec![Word {
             start: Duration::from_millis(1000),
             end: Duration::from_millis(2400),
-            chars: 1,
+            text: "a".into(),
         }]);
         l.resolve_ends(Some(Duration::from_secs(100)));
         assert_eq!(
@@ -1755,7 +1804,7 @@ mod tests {
         lrc.lines[0].words = Some(vec![Word {
             start: Duration::from_millis(999),
             end: Duration::from_millis(1999),
-            chars: 3,
+            text: "xxx".into(),
         }]);
         let yrc = parse_yrc("[0,3000](0,600,0)天(600,600,0)黑(1200,900,0)了\n");
         merge_words(&mut lrc, &yrc);
@@ -1828,7 +1877,8 @@ mod tests {
         assert_eq!(words.len(), 3, "三个字对应三段（末尾那个没有正文的段被丢掉）");
         assert_eq!(words[0].start, Duration::ZERO);
         assert_eq!(words[0].end, Duration::from_millis(600));
-        assert_eq!(words[0].chars, 1);
+        assert_eq!(words[0].chars(), 1);
+        assert_eq!(words[0].text, "天");
         assert_eq!(words[2].start, Duration::from_millis(1200));
         assert_eq!(words[2].end, Duration::from_millis(2100));
     }
@@ -1866,8 +1916,10 @@ mod tests {
         let l = parse_yrc("[0,2000](0,1000,0)hoho(1000,1000,0)gogo\n");
         let words = l.lines[0].words.as_ref().unwrap();
         assert_eq!(words.len(), 2);
-        assert_eq!(words[0].chars, 4, "hoho 是 4 个字符");
-        assert_eq!(words[1].chars, 4);
+        assert_eq!(words[0].chars(), 4, "hoho 是 4 个字符");
+        assert_eq!(words[0].text, "hoho");
+        assert_eq!(words[1].chars(), 4);
+        assert_eq!(words[1].text, "gogo");
     }
 
     /// 零时长的段被丢掉，但它的**字符数要并到前一段**——否则擦亮会少几个字。
@@ -1876,7 +1928,8 @@ mod tests {
         let l = parse_yrc("[0,2000](0,1000,0)ab(1000,1000,0)cd(2000,0,0)ef\n");
         let words = l.lines[0].words.as_ref().unwrap();
         assert_eq!(words.len(), 2, "零长段应被并掉");
-        assert_eq!(words[1].chars, 4, "被并掉的两个字要加到前一段（2+2）");
+        assert_eq!(words[1].chars(), 4, "被并掉的两个字要加到前一段（2+2）");
+        assert_eq!(words[1].text, "cdef");
         assert_eq!(l.lines[0].text, "abcdef", "正文仍保留全部文字");
     }
 
@@ -1978,10 +2031,11 @@ mod tests {
                     .map(|&(a, b, c)| Word {
                         start: Duration::from_millis(a),
                         end: Duration::from_millis(b),
-                        chars: c,
+                        text: "x".repeat(c.max(1)),
                     })
                     .collect(),
             ),
+            ..Default::default()
         }
     }
 

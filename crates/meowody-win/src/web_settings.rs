@@ -65,6 +65,16 @@
 //!     `lyrics_lit_opacity` / `lyrics_rest_opacity`（整数只接受
 //!     100/90/80/70/60/50/30 → 绝对百分比；其它值拒绝，不夹取）、`lyrics_alignment`
 //!     （left|center|right）、`lyrics_center_last_only`（bool）、`lyrics_animate_centering`（bool）。
+//!     v2.8.0 歌词升级 v15 追加（同为 `lyrics_*`，复用同一 `apply_lyrics_set` 校验层）：
+//!     `lyrics_source_netease` / `lyrics_source_qq` / `lyrics_source_kugou` / `lyrics_source_soda`（bool，
+//!     读写 `config.lyrics.sources.enabled`，写回时只保留合法来源 ID、去重并按
+//!     netease→qq→kugou→soda 稳定排序）、`lyrics_prefer_word_by_word`（bool）、
+//!     `lyrics_online_rule`（default|sequential|parallel_ordered|parallel_first_available，非法值拒绝）、
+//!     `lyrics_source_priority`（字符串，逗号分隔来源 ID；去空白/小写/去重/只保留合法 ID，空 = 清空）、
+//!     `lyrics_pipeline_v2`（bool，本地灰度开关）、`lyrics_local_directories`（字符串，按换行或分号
+//!     拆分为本地歌词目录列表；trim/去空/去重，不校验目录是否存在，空 = 清空）、`lyrics_local_mode`
+//!     （disabled|fallback_only|first）、`lyrics_bilingual_coexist`（bool → 译文与音译并存）、
+//!     `lyrics_retry_budget`（整数 0..=10；非整数 → `not_an_integer`，越界 → `not_a_level`，不夹取）。
 //!   - `{"type":"window","action":"minimize|maximize|toggle_maximize|close|drag|resize","edge":"left|right|top|bottom|top-left|top-right|bottom-left|bottom-right"}`：
 //!     自绘标题栏的窗口控制。
 //!   - `{"type":"retry_save"}`：保存失败后点「重试」。
@@ -73,7 +83,9 @@
 //!     `avoid_icons` / `media_bar` / `settings_backdrop`）。
 //!     `page:"lyrics"`（批次 8；v2.1 B3 起含 `motion`）：只复位歌词页字段（`enabled` / `offline` /
 //!     `conversion` / `text` / `karaoke` / `layout` / `cache_no_lyrics` / `motion` →
-//!     `LyricsConfig::default()`），不动 `spacing`（布局页）与 `hover_time`（外观页）。
+//!     `LyricsConfig::default()`；v15 起还复位 `sources` / `local.mode` / `bilingual` /
+//!     `retry_budget` / `pipeline_v2`），不动 `spacing`（布局页）、`hover_time`（外观页）与
+//!     `local.directories`（用户手工维护的本地歌词目录，属于数据，不随「重置歌词页」清空）。
 //!     `page:"layout"` 只复位 `lyric_cur_epx` + `spacing`。
 //!   - `{"type":"hotkeys_retry"}`（v2.1 B3）：快捷键页「重新尝试注册」→ `SettingsAction::RetryHotkeys`。
 //!   - `{"type":"close"}`：页面请求关闭（v2.1 B3 起页面 Esc 不再触发，只保留协议兼容；关窗由标题栏 ✕ / Alt+F4）。
@@ -102,11 +114,12 @@ use std::time::{Duration, Instant};
 
 use meowody_core::config::{
     BackgroundConfig, BackgroundMaterial, BackgroundStyle, ConversionMode, DiagnosticsConfig, HotkeysConfig,
-    LYRIC_BOX_WIDTH_MAX_EPX, LYRIC_BOX_WIDTH_MIN_EPX, LYRIC_CUR_EPX_MAX, LYRIC_CUR_EPX_MIN, LyricAlignment,
-    LyricColorPreset, LyricMotionDuration, LyricSpacingPreset, LyricsConfig, LyricsKaraokeConfig, LyricsLayoutConfig,
-    LyricsMotionConfig, LyricsSpacingConfig, LyricsTextConfig, MediaBarConfig, MediaSourcesConfig,
-    SPECTRUM_SENSITIVITY_MAX_PERCENT, SPECTRUM_SENSITIVITY_MIN_PERCENT, SettingsBackdrop, SourceSelectionMode,
-    SpectrumCaptureSource, SpectrumColorSource, SpectrumConfig, SpectrumStyle, ThemeMode,
+    LYRIC_BOX_WIDTH_MAX_EPX, LYRIC_BOX_WIDTH_MIN_EPX, LYRIC_CUR_EPX_MAX, LYRIC_CUR_EPX_MIN, LYRICS_SOURCE_KUGOU,
+    LYRICS_SOURCE_NETEASE, LYRICS_SOURCE_QQ, LYRICS_SOURCE_SODA, LyricAlignment, LyricColorPreset, LyricMotionDuration,
+    LyricSpacingPreset, LyricsBilingualConfig, LyricsConfig, LyricsKaraokeConfig, LyricsLayoutConfig, LyricsLocalMode,
+    LyricsMotionConfig, LyricsOnlineRule, LyricsSourcesConfig, LyricsSpacingConfig, LyricsTextConfig, MediaBarConfig,
+    MediaSourcesConfig, SPECTRUM_SENSITIVITY_MAX_PERCENT, SPECTRUM_SENSITIVITY_MIN_PERCENT, SettingsBackdrop,
+    SourceSelectionMode, SpectrumCaptureSource, SpectrumColorSource, SpectrumConfig, SpectrumStyle, ThemeMode,
 };
 use meowody_core::{dpi_or_base, px_from_epx};
 use webview2_com::Microsoft::Web::WebView2::Win32 as wv2;
@@ -2262,9 +2275,28 @@ fn build_state_json_with_diagnostics(
             "diagnostics_enabled": config.diagnostics.enabled,
             "diagnostics_to_log": config.diagnostics.to_log,
     });
-    if let (Some(base), Some(extra)) = (config_obj.as_object_mut(), batch9_config.as_object()) {
-        for (key, value) in extra {
-            base.insert(key.clone(), value.clone());
+    // 歌词升级 v15（v2.8.0）：单独成块，避免主 json! 字面量递归层数超限。
+    let lyrics_v15_config = serde_json::json!({
+            "lyrics_source_netease": lyrics_source_enabled(config, LYRICS_SOURCE_NETEASE),
+            "lyrics_source_qq": lyrics_source_enabled(config, LYRICS_SOURCE_QQ),
+            "lyrics_source_kugou": lyrics_source_enabled(config, LYRICS_SOURCE_KUGOU),
+            "lyrics_source_soda": lyrics_source_enabled(config, LYRICS_SOURCE_SODA),
+            "lyrics_prefer_word_by_word": config.lyrics.sources.prefer_word_by_word,
+            "lyrics_online_rule": lyrics_online_rule_str(config.lyrics.sources.online_rule),
+            "lyrics_source_priority": format_lyrics_source_priority(&config.lyrics.sources.priority),
+            "lyrics_pipeline_v2": config.lyrics.pipeline_v2,
+            "lyrics_local_directories": format_lyrics_local_directories(&config.lyrics.local.directories),
+            "lyrics_local_mode": lyrics_local_mode_str(config.lyrics.local.mode),
+            "lyrics_bilingual_coexist": config.lyrics.bilingual.keep_translation_with_romanization,
+            "lyrics_retry_budget": config.lyrics.retry_budget,
+    });
+    if let Some(base) = config_obj.as_object_mut() {
+        for extra in [&batch9_config, &lyrics_v15_config] {
+            if let Some(extra) = extra.as_object() {
+                for (key, value) in extra {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
         }
     }
     let media_sources_meta = serde_json::json!({
@@ -2523,10 +2555,16 @@ fn parse_lyrics_opacity(raw: &serde_json::Value) -> Result<u8, &'static str> {
 ///   吸附（越界整数夹取，不算坏值）；非整数 → `not_an_integer`；
 /// - `lyrics_lit_opacity` / `lyrics_rest_opacity`：[`parse_lyrics_opacity`]（七级档位、
 ///   不夹取、无「跟随主题」；解耦后为绝对百分比）；
+/// - v15 新键：来源开关（[`set_lyrics_source_enabled`]，写回时按稳定顺序归一化）、
+///   `lyrics_online_rule` / `lyrics_local_mode`（非字符串 → `not_a_string`，未知取值 →
+///   `unknown_value`）、`lyrics_source_priority`（[`parse_lyrics_source_priority`]）、
+///   `lyrics_local_directories`（[`parse_lyrics_local_directories`]）、
+///   `lyrics_retry_budget`（[`parse_lyrics_retry_budget`]）；
 /// - 其它 `lyrics_*` 键 → `Err("unknown_key")`。
 ///
 /// 只写歌词页字段（`enabled` / `offline` / `conversion` / `text` / `karaoke` / `layout` /
-/// `cache_no_lyrics`），不触碰 `spacing` / `motion` / `hover_time`。
+/// `cache_no_lyrics` / `sources` / `local` / `bilingual` / `retry_budget` / `pipeline_v2`），
+/// 不触碰 `spacing` / `motion` / `hover_time`。
 fn apply_lyrics_set(config: &mut meowody_core::Config, key: &str, raw: &serde_json::Value) -> Result<(), &'static str> {
     match key {
         "lyrics_enabled" => config.lyrics.enabled = json_to_bool(raw).ok_or("not_a_bool")?,
@@ -2577,13 +2615,207 @@ fn apply_lyrics_set(config: &mut meowody_core::Config, key: &str, raw: &serde_js
         "lyrics_animate_centering" => {
             config.lyrics.layout.animate_centering = json_to_bool(raw).ok_or("not_a_bool")?;
         }
+        // ---- 歌词升级 v15（v2.8.0）：在线源 / 本地库 / 双语 / 重试预算 / v2 管线灰度 ----
+        "lyrics_source_netease" => {
+            let enabled = json_to_bool(raw).ok_or("not_a_bool")?;
+            set_lyrics_source_enabled(config, LYRICS_SOURCE_NETEASE, enabled);
+        }
+        "lyrics_source_qq" => {
+            let enabled = json_to_bool(raw).ok_or("not_a_bool")?;
+            set_lyrics_source_enabled(config, LYRICS_SOURCE_QQ, enabled);
+        }
+        "lyrics_source_kugou" => {
+            let enabled = json_to_bool(raw).ok_or("not_a_bool")?;
+            set_lyrics_source_enabled(config, LYRICS_SOURCE_KUGOU, enabled);
+        }
+        "lyrics_source_soda" => {
+            let enabled = json_to_bool(raw).ok_or("not_a_bool")?;
+            set_lyrics_source_enabled(config, LYRICS_SOURCE_SODA, enabled);
+        }
+        "lyrics_prefer_word_by_word" => {
+            config.lyrics.sources.prefer_word_by_word = json_to_bool(raw).ok_or("not_a_bool")?;
+        }
+        "lyrics_online_rule" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            config.lyrics.sources.online_rule = parse_lyrics_online_rule(text).ok_or("unknown_value")?;
+        }
+        "lyrics_source_priority" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            config.lyrics.sources.priority = parse_lyrics_source_priority(text);
+        }
+        "lyrics_pipeline_v2" => {
+            config.lyrics.pipeline_v2 = json_to_bool(raw).ok_or("not_a_bool")?;
+        }
+        "lyrics_local_directories" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            config.lyrics.local.directories = parse_lyrics_local_directories(text);
+        }
+        "lyrics_local_mode" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            config.lyrics.local.mode = parse_lyrics_local_mode(text).ok_or("unknown_value")?;
+        }
+        "lyrics_bilingual_coexist" => {
+            config.lyrics.bilingual.keep_translation_with_romanization = json_to_bool(raw).ok_or("not_a_bool")?;
+        }
+        "lyrics_retry_budget" => config.lyrics.retry_budget = parse_lyrics_retry_budget(raw)?,
         _ => return Err("unknown_key"),
     }
     Ok(())
 }
 
+// ---- 歌词升级 v15（v2.8.0）：来源 / 本地库 / 双语 / 重试预算 / v2 管线 -------------------------
+
+/// 在线歌词源 ID 的唯一合法集合与稳定顺序（与 `meowody_core::config` 常量一致）。
+/// 任何来源开关写回 `config.lyrics.sources.enabled` 时都按此顺序归一化。
+const LYRICS_SOURCE_ORDER: [&str; 4] = [
+    LYRICS_SOURCE_NETEASE,
+    LYRICS_SOURCE_QQ,
+    LYRICS_SOURCE_KUGOU,
+    LYRICS_SOURCE_SODA,
+];
+
+/// 在线取词规则的合法线值（与 `LyricsOnlineRule` 的 serde `snake_case` 一一对应）。
+const LYRICS_ONLINE_RULE_VALUES: [(&str, LyricsOnlineRule); 4] = [
+    ("default", LyricsOnlineRule::Default),
+    ("sequential", LyricsOnlineRule::Sequential),
+    ("parallel_ordered", LyricsOnlineRule::ParallelOrdered),
+    ("parallel_first_available", LyricsOnlineRule::ParallelFirstAvailable),
+];
+
+/// 本地歌词库模式的合法线值（与 `LyricsLocalMode` 的 serde `snake_case` 一一对应）。
+const LYRICS_LOCAL_MODE_VALUES: [(&str, LyricsLocalMode); 3] = [
+    ("disabled", LyricsLocalMode::Disabled),
+    ("fallback_only", LyricsLocalMode::FallbackOnly),
+    ("first", LyricsLocalMode::First),
+];
+
+/// `lyrics_retry_budget` 的合法上限：0 = 使用默认上限 10 次，1..=10 直接生效。
+const LYRICS_RETRY_BUDGET_MAX: u8 = 10;
+
+/// 读取 `config.lyrics.sources.enabled` 是否包含某个来源（大小写/首尾空白容错，与 core 规范化一致）。
+fn lyrics_source_enabled(config: &meowody_core::Config, id: &str) -> bool {
+    config
+        .lyrics
+        .sources
+        .enabled
+        .iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(id))
+}
+
+/// 归一化启用的在线源：只保留 [`LYRICS_SOURCE_ORDER`] 里的合法 ID、去重，并固定为
+/// netease→qq→kugou→soda 的稳定顺序（未知/重复项被丢弃）。
+fn normalize_lyrics_enabled_sources(enabled: &[String]) -> Vec<String> {
+    LYRICS_SOURCE_ORDER
+        .iter()
+        .filter(|canonical| enabled.iter().any(|item| item.trim().eq_ignore_ascii_case(canonical)))
+        .map(|canonical| (*canonical).to_owned())
+        .collect()
+}
+
+/// 写入单个在线源开关：先增删再统一归一化（固定顺序 / 去重 / 丢弃未知 ID）。
+fn set_lyrics_source_enabled(config: &mut meowody_core::Config, id: &str, enabled: bool) {
+    let mut enabled_ids = config.lyrics.sources.enabled.clone();
+    if enabled {
+        if !enabled_ids.iter().any(|item| item.trim().eq_ignore_ascii_case(id)) {
+            enabled_ids.push(id.to_owned());
+        }
+    } else {
+        enabled_ids.retain(|item| !item.trim().eq_ignore_ascii_case(id));
+    }
+    config.lyrics.sources.enabled = normalize_lyrics_enabled_sources(&enabled_ids);
+}
+
+/// 解析 `lyrics_online_rule` 的线值：只接受 [`LYRICS_ONLINE_RULE_VALUES`]，未知值返回 `None`
+/// （不夹取、不回落默认）。
+fn parse_lyrics_online_rule(text: &str) -> Option<LyricsOnlineRule> {
+    LYRICS_ONLINE_RULE_VALUES
+        .iter()
+        .find(|(wire, _)| *wire == text)
+        .map(|(_, rule)| *rule)
+}
+
+/// `LyricsOnlineRule` → 页面/状态统一使用的线值。
+fn lyrics_online_rule_str(rule: LyricsOnlineRule) -> &'static str {
+    LYRICS_ONLINE_RULE_VALUES
+        .iter()
+        .find(|(_, candidate)| *candidate == rule)
+        .map(|(wire, _)| *wire)
+        .unwrap_or("default")
+}
+
+/// 解析 `lyrics_local_mode` 的线值：只接受 [`LYRICS_LOCAL_MODE_VALUES`]，未知值返回 `None`。
+fn parse_lyrics_local_mode(text: &str) -> Option<LyricsLocalMode> {
+    LYRICS_LOCAL_MODE_VALUES
+        .iter()
+        .find(|(wire, _)| *wire == text)
+        .map(|(_, mode)| *mode)
+}
+
+/// `LyricsLocalMode` → 页面/状态统一使用的线值。
+fn lyrics_local_mode_str(mode: LyricsLocalMode) -> &'static str {
+    LYRICS_LOCAL_MODE_VALUES
+        .iter()
+        .find(|(_, candidate)| *candidate == mode)
+        .map(|(wire, _)| *wire)
+        .unwrap_or("fallback_only")
+}
+
+/// 解析 `lyrics_source_priority` 文本：按逗号拆分，trim + 小写，只保留合法来源 ID，
+/// 去重（保留首次出现顺序）；空串 → 空列表（清空优先级，回到默认注册顺序）。
+fn parse_lyrics_source_priority(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(',') {
+        let id = part.trim().to_ascii_lowercase();
+        if id.is_empty() || !LYRICS_SOURCE_ORDER.contains(&id.as_str()) || out.iter().any(|seen| seen == &id) {
+            continue;
+        }
+        out.push(id);
+    }
+    out
+}
+
+/// 优先级列表 → 页面文本：先按 [`parse_lyrics_source_priority`] 同规则归一化，再用逗号连接。
+/// 保证「回读文本再写回」得到同一份 `Vec<String>`（非法/重复项在回读时也不会丢）。
+fn format_lyrics_source_priority(priority: &[String]) -> String {
+    parse_lyrics_source_priority(&priority.join(",")).join(",")
+}
+
+/// 解析 `lyrics_local_directories` 文本：按换行（`\n` / `\r`）或分号 `;` 拆分为目录列表，
+/// trim、去空项、去重（保留首次出现顺序）。**不校验目录是否存在**，原样保存用户写的路径。
+fn parse_lyrics_local_directories(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(['\n', '\r', ';']) {
+        let dir = part.trim();
+        if dir.is_empty() || out.iter().any(|seen| seen == dir) {
+            continue;
+        }
+        out.push(dir.to_owned());
+    }
+    out
+}
+
+/// 本地目录列表 → 页面文本（每行一个目录）：先按 [`parse_lyrics_local_directories`] 同规则归一化，
+/// 再用 `\n` 连接。保证回读文本（textarea 每行一个）再写回得到同一份 `Vec<String>`。
+fn format_lyrics_local_directories(directories: &[String]) -> String {
+    parse_lyrics_local_directories(&directories.join("\n")).join("\n")
+}
+
+/// 解析 `lyrics_retry_budget`：只接受整数（[`json_to_integral_int`]），
+/// 非整数 → `not_an_integer`；整数但不在 `0..=10` → `not_a_level`（**不夹取**，与同页
+/// `lyrics_lit_opacity` / `lyrics_rest_opacity` 的越界拒绝风格一致）。
+fn parse_lyrics_retry_budget(raw: &serde_json::Value) -> Result<u8, &'static str> {
+    let requested = json_to_integral_int(raw).ok_or("not_an_integer")?;
+    if (0..=i64::from(LYRICS_RETRY_BUDGET_MAX)).contains(&requested) {
+        Ok(requested as u8)
+    } else {
+        Err("not_a_level")
+    }
+}
+
 /// 歌词页复位时涉及的字段快照（`enabled` / `offline` / `conversion` / `text` / `karaoke` /
-/// `layout` / `cache_no_lyrics` / `motion`）；`spacing` / `hover_time` 不在此列，复位时保持不动。
+/// `layout` / `cache_no_lyrics` / `motion` / `sources` / `local.mode` / `bilingual` /
+/// `retry_budget` / `pipeline_v2`）；`spacing` / `hover_time` 与 `local.directories`
+/// （用户手工维护的本地歌词目录数据）不在此列，复位时保持不动。
 ///
 /// v2.1 B3 §5.3：`lyrics.motion`（换行淡入淡出 `transition_enabled` 与动画时长 `duration`）
 /// 的控件搬到歌词页「显示与动效」后，从布局页 reset 范围移到歌词页 reset 范围。
@@ -2596,6 +2828,11 @@ type LyricsPageFields = (
     LyricsLayoutConfig,
     bool,
     LyricsMotionConfig,
+    LyricsSourcesConfig,
+    LyricsLocalMode,
+    LyricsBilingualConfig,
+    // 标准库只为元组实现到 12 元 PartialEq；把 (retry_budget, pipeline_v2) 合并为一元。
+    (u8, bool),
 );
 
 /// 取歌词页字段快照（供 [`reset_lyrics_page`] 判断是否真的发生了变化）。
@@ -2609,13 +2846,21 @@ fn lyrics_page_fields(lyrics: &LyricsConfig) -> LyricsPageFields {
         lyrics.layout,
         lyrics.cache_no_lyrics,
         lyrics.motion,
+        lyrics.sources.clone(),
+        lyrics.local.mode,
+        lyrics.bilingual.clone(),
+        (lyrics.retry_budget, lyrics.pipeline_v2),
     )
 }
 
 /// 批次 8（v2.1 B3 调整）：歌词页「恢复默认」的纯函数复位层（可单测）：只复位歌词页字段。
 ///
 /// 复位 `enabled` / `offline` / `conversion` / `text` / `karaoke` / `layout` / `cache_no_lyrics`
-/// / `motion` → `LyricsConfig::default()` 的值；**不动** `spacing`（布局页）与 `hover_time`（外观页），
+/// / `motion` → `LyricsConfig::default()` 的值；v15 起还复位 `sources`（开关 / 优先级 / 在线规则 /
+/// 逐字优先）、`local.mode`、`bilingual`、`retry_budget` 与 `pipeline_v2`。
+///
+/// **不动** `spacing`（布局页）与 `hover_time`（外观页）；**也不清空 `local.directories`**——
+/// 本地歌词目录是用户手工选择的目录数据，不随「重置歌词页」这类显示设置复位而被误删。
 /// 也不动其它任何配置。返回是否真的有字段变化。
 fn reset_lyrics_page(config: &mut meowody_core::Config) -> bool {
     let defaults = LyricsConfig::default();
@@ -2628,6 +2873,12 @@ fn reset_lyrics_page(config: &mut meowody_core::Config) -> bool {
     config.lyrics.layout = defaults.layout;
     config.lyrics.cache_no_lyrics = defaults.cache_no_lyrics;
     config.lyrics.motion = defaults.motion;
+    config.lyrics.sources = defaults.sources;
+    // 本地库模式复位默认；`local.directories` 保留用户数据（见函数文档）。
+    config.lyrics.local.mode = defaults.local.mode;
+    config.lyrics.bilingual = defaults.bilingual;
+    config.lyrics.retry_budget = defaults.retry_budget;
+    config.lyrics.pipeline_v2 = defaults.pipeline_v2;
     before != lyrics_page_fields(&config.lyrics)
 }
 
@@ -4449,6 +4700,21 @@ mod tests {
         assert_eq!(config.lyrics.layout.alignment, LyricAlignment::Left);
         assert!(!config.lyrics.layout.center_last_only);
         assert!(config.lyrics.layout.animate_centering);
+        // v15 默认值：网易云 + QQ 开启、酷狗/汽水默认关；逐字优先 / 译文音译并存 / v2 管线默认开；
+        // 本地目录默认空、本地库默认仅兜底、重试预算 0（= 默认上限 10 次）。
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec!["netease".to_string(), "qq".to_string()],
+            "v15 默认只开网易云 + QQ"
+        );
+        assert!(config.lyrics.sources.priority.is_empty());
+        assert_eq!(config.lyrics.sources.online_rule, LyricsOnlineRule::Default);
+        assert!(config.lyrics.sources.prefer_word_by_word);
+        assert!(config.lyrics.local.directories.is_empty());
+        assert_eq!(config.lyrics.local.mode, LyricsLocalMode::FallbackOnly);
+        assert!(config.lyrics.bilingual.keep_translation_with_romanization);
+        assert_eq!(config.lyrics.retry_budget, 0);
+        assert!(config.lyrics.pipeline_v2);
 
         // 布尔键：每个键 false / true 各写一次都能回读。
         let bool_keys = [
@@ -4462,6 +4728,13 @@ mod tests {
             "lyrics_karaoke_enabled",
             "lyrics_center_last_only",
             "lyrics_animate_centering",
+            "lyrics_prefer_word_by_word",
+            "lyrics_pipeline_v2",
+            "lyrics_bilingual_coexist",
+            "lyrics_source_netease",
+            "lyrics_source_qq",
+            "lyrics_source_kugou",
+            "lyrics_source_soda",
         ];
         let read_bool = |config: &meowody_core::Config, key: &str| -> bool {
             match key {
@@ -4475,6 +4748,18 @@ mod tests {
                 "lyrics_karaoke_enabled" => config.lyrics.karaoke.enabled,
                 "lyrics_center_last_only" => config.lyrics.layout.center_last_only,
                 "lyrics_animate_centering" => config.lyrics.layout.animate_centering,
+                "lyrics_prefer_word_by_word" => config.lyrics.sources.prefer_word_by_word,
+                "lyrics_pipeline_v2" => config.lyrics.pipeline_v2,
+                "lyrics_bilingual_coexist" => config.lyrics.bilingual.keep_translation_with_romanization,
+                "lyrics_source_netease" => config
+                    .lyrics
+                    .sources
+                    .enabled
+                    .iter()
+                    .any(|id| id == LYRICS_SOURCE_NETEASE),
+                "lyrics_source_qq" => config.lyrics.sources.enabled.iter().any(|id| id == LYRICS_SOURCE_QQ),
+                "lyrics_source_kugou" => config.lyrics.sources.enabled.iter().any(|id| id == LYRICS_SOURCE_KUGOU),
+                "lyrics_source_soda" => config.lyrics.sources.enabled.iter().any(|id| id == LYRICS_SOURCE_SODA),
                 other => panic!("unexpected lyrics bool key {other}"),
             }
         };
@@ -4541,6 +4826,144 @@ mod tests {
                 assert_eq!(actual, level, "{key}={level}");
             }
         }
+        // v15 枚举键：在线取词规则四档 / 本地库模式三档往返，且线值与 serde snake_case 完全一致。
+        for (wire, rule) in LYRICS_ONLINE_RULE_VALUES {
+            assert_eq!(
+                apply_lyrics_set(&mut config, "lyrics_online_rule", &json!(wire)),
+                Ok(()),
+                "{wire}"
+            );
+            assert_eq!(config.lyrics.sources.online_rule, rule, "{wire}");
+            assert_eq!(lyrics_online_rule_str(rule), wire, "{wire}");
+            assert_eq!(
+                serde_json::to_value(rule).expect("serialize online rule"),
+                json!(wire),
+                "{wire} 的 serde 线值必须与页面/状态一致"
+            );
+        }
+        for (wire, mode) in LYRICS_LOCAL_MODE_VALUES {
+            assert_eq!(
+                apply_lyrics_set(&mut config, "lyrics_local_mode", &json!(wire)),
+                Ok(()),
+                "{wire}"
+            );
+            assert_eq!(config.lyrics.local.mode, mode, "{wire}");
+            assert_eq!(lyrics_local_mode_str(mode), wire, "{wire}");
+            assert_eq!(
+                serde_json::to_value(mode).expect("serialize local mode"),
+                json!(wire),
+                "{wire} 的 serde 线值必须与页面/状态一致"
+            );
+        }
+        // v15 重试预算：0..=10 每个整数原样往返；字符串整数 / 值为整数的浮点沿用本页整型协议。
+        for budget in 0..=LYRICS_RETRY_BUDGET_MAX {
+            assert_eq!(
+                apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(budget)),
+                Ok(())
+            );
+            assert_eq!(config.lyrics.retry_budget, budget);
+        }
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!("8")),
+            Ok(())
+        );
+        assert_eq!(config.lyrics.retry_budget, 8);
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(9.0)),
+            Ok(())
+        );
+        assert_eq!(config.lyrics.retry_budget, 9);
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(0)), Ok(()));
+        // v15 来源开关：写回统一归一化为 netease,qq,kugou,soda 稳定顺序（与点击/原始顺序无关），
+        // 去重并丢弃未知来源 ID。
+        config.lyrics.sources.enabled = vec![
+            "soda".to_string(),
+            "QQ".to_string(),
+            "kugou".to_string(),
+            "netease".to_string(),
+            "qq".to_string(),
+            "unknown".to_string(),
+        ];
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_kugou", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec![
+                "netease".to_string(),
+                "qq".to_string(),
+                "kugou".to_string(),
+                "soda".to_string()
+            ],
+            "来源启用列表必须固定为 netease,qq,kugou,soda 并去重/丢弃未知项"
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_netease", &json!(false)),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec!["qq".to_string(), "kugou".to_string(), "soda".to_string()]
+        );
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_source_qq", &json!(0)), Ok(()));
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec!["kugou".to_string(), "soda".to_string()]
+        );
+        // v15 来源优先级：逗号分隔、trim/小写/去重/只保留合法 ID；空串清空。
+        assert_eq!(
+            apply_lyrics_set(
+                &mut config,
+                "lyrics_source_priority",
+                &json!(" Soda , QQ, bogus, kugou, , qq, netease ")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.sources.priority,
+            vec![
+                "soda".to_string(),
+                "qq".to_string(),
+                "kugou".to_string(),
+                "netease".to_string()
+            ]
+        );
+        assert_eq!(
+            format_lyrics_source_priority(&config.lyrics.sources.priority),
+            "soda,qq,kugou,netease"
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_priority", &json!("")),
+            Ok(())
+        );
+        assert!(config.lyrics.sources.priority.is_empty());
+        // v15 本地目录：按换行/分号拆分、trim/去空/去重，不校验目录是否存在；空串清空。
+        assert_eq!(
+            apply_lyrics_set(
+                &mut config,
+                "lyrics_local_directories",
+                &json!("  D:\\Lyrics ; E:\\More\\Lyrics\n\n D:\\Lyrics \r\n F:\\NotExist ")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.local.directories,
+            vec![
+                "D:\\Lyrics".to_string(),
+                "E:\\More\\Lyrics".to_string(),
+                "F:\\NotExist".to_string()
+            ]
+        );
+        assert_eq!(
+            format_lyrics_local_directories(&config.lyrics.local.directories),
+            "D:\\Lyrics\nE:\\More\\Lyrics\nF:\\NotExist"
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_local_directories", &json!("")),
+            Ok(())
+        );
+        assert!(config.lyrics.local.directories.is_empty());
 
         // 混合一组自定义值后做持久化往返（配置序列化 → 反序列化仍是同一份）。
         assert_eq!(
@@ -4565,6 +4988,48 @@ mod tests {
             apply_lyrics_set(&mut config, "lyrics_feather_percent", &json!(25)),
             Ok(())
         );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_kugou", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_source_qq", &json!(true)), Ok(()));
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_soda", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_netease", &json!(false)),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_prefer_word_by_word", &json!(false)),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_online_rule", &json!("parallel_ordered")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_priority", &json!("soda, qq")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_pipeline_v2", &json!(false)),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_local_directories", &json!("D:\\Lyrics\nE:\\More")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_local_mode", &json!("first")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_bilingual_coexist", &json!(false)),
+            Ok(())
+        );
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(7)), Ok(()));
         assert_eq!(config.lyrics.karaoke.feather_percent, 20, "25 并列 20/30 → 较小档 20");
         assert_eq!(config.lyrics.conversion, ConversionMode::Traditional);
         assert_eq!(config.lyrics.layout.alignment, LyricAlignment::Center);
@@ -4572,6 +5037,24 @@ mod tests {
         assert_eq!(config.lyrics.karaoke.rest_color, LyricColorPreset::Mint);
         assert_eq!(config.lyrics.karaoke.lit_opacity, 70);
         assert_eq!(config.lyrics.karaoke.rest_opacity, 60);
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec!["qq".to_string(), "kugou".to_string(), "soda".to_string()]
+        );
+        assert!(!config.lyrics.sources.prefer_word_by_word);
+        assert_eq!(config.lyrics.sources.online_rule, LyricsOnlineRule::ParallelOrdered);
+        assert_eq!(
+            config.lyrics.sources.priority,
+            vec!["soda".to_string(), "qq".to_string()]
+        );
+        assert!(!config.lyrics.pipeline_v2);
+        assert_eq!(
+            config.lyrics.local.directories,
+            vec!["D:\\Lyrics".to_string(), "E:\\More".to_string()]
+        );
+        assert_eq!(config.lyrics.local.mode, LyricsLocalMode::First);
+        assert!(!config.lyrics.bilingual.keep_translation_with_romanization);
+        assert_eq!(config.lyrics.retry_budget, 7);
 
         let saved = serde_json::to_string(&config).expect("serialize");
         for needle in [
@@ -4582,6 +5065,14 @@ mod tests {
             "\"lit_opacity\":70",
             "\"rest_opacity\":60",
             "\"feather_percent\":20",
+            "\"enabled\":[\"qq\",\"kugou\",\"soda\"]",
+            "\"online_rule\":\"parallel_ordered\"",
+            "\"prefer_word_by_word\":false",
+            "\"priority\":[\"soda\",\"qq\"]",
+            "\"pipeline_v2\":false",
+            "\"retry_budget\":7",
+            "\"keep_translation_with_romanization\":false",
+            "\"mode\":\"first\"",
         ] {
             assert!(saved.contains(needle), "wire value missing {needle}: {saved}");
         }
@@ -4852,6 +5343,17 @@ mod tests {
             ("lyrics_alignment", json!("right")),
             ("lyrics_center_last_only", json!(true)),
             ("lyrics_animate_centering", json!(false)),
+            ("lyrics_source_netease", json!(false)),
+            ("lyrics_source_kugou", json!(true)),
+            ("lyrics_source_soda", json!(true)),
+            ("lyrics_prefer_word_by_word", json!(false)),
+            ("lyrics_online_rule", json!("sequential")),
+            ("lyrics_source_priority", json!("soda,qq")),
+            ("lyrics_pipeline_v2", json!(false)),
+            ("lyrics_local_directories", json!("D:\\Lyrics")),
+            ("lyrics_local_mode", json!("first")),
+            ("lyrics_bilingual_coexist", json!(false)),
+            ("lyrics_retry_budget", json!(7)),
         ];
         for (key, raw) in &setup {
             assert_eq!(apply_lyrics_set(&mut config, key, raw), Ok(()), "{key}={raw}");
@@ -4893,6 +5395,42 @@ mod tests {
             ("lyrics_feather_percent", json!("wide"), "not_an_integer"),
             ("lyrics_feather_percent", json!(null), "not_an_integer"),
             ("lyrics_feather_percent", json!(true), "not_an_integer"),
+            // v15 新键：类型错误 / 未知枚举 / 越界数值都必须拒绝且不改配置。
+            ("lyrics_source_netease", json!("true"), "not_a_bool"),
+            ("lyrics_source_qq", json!(null), "not_a_bool"),
+            ("lyrics_source_kugou", json!([1]), "not_a_bool"),
+            ("lyrics_source_soda", json!({}), "not_a_bool"),
+            ("lyrics_prefer_word_by_word", json!("yes"), "not_a_bool"),
+            ("lyrics_prefer_word_by_word", json!(null), "not_a_bool"),
+            ("lyrics_pipeline_v2", json!("off"), "not_a_bool"),
+            ("lyrics_pipeline_v2", json!([]), "not_a_bool"),
+            ("lyrics_bilingual_coexist", json!("no"), "not_a_bool"),
+            ("lyrics_bilingual_coexist", json!(null), "not_a_bool"),
+            ("lyrics_online_rule", json!("fastest"), "unknown_value"),
+            ("lyrics_online_rule", json!("Default"), "unknown_value"),
+            ("lyrics_online_rule", json!("parallel-first"), "unknown_value"),
+            ("lyrics_online_rule", json!(1), "not_a_string"),
+            ("lyrics_online_rule", json!(null), "not_a_string"),
+            ("lyrics_online_rule", json!(true), "not_a_string"),
+            ("lyrics_local_mode", json!("always"), "unknown_value"),
+            ("lyrics_local_mode", json!(""), "unknown_value"),
+            ("lyrics_local_mode", json!("FallbackOnly"), "unknown_value"),
+            ("lyrics_local_mode", json!(true), "not_a_string"),
+            ("lyrics_local_mode", json!(null), "not_a_string"),
+            ("lyrics_source_priority", json!(1), "not_a_string"),
+            ("lyrics_source_priority", json!(null), "not_a_string"),
+            ("lyrics_source_priority", json!(["qq"]), "not_a_string"),
+            ("lyrics_local_directories", json!([]), "not_a_string"),
+            ("lyrics_local_directories", json!(true), "not_a_string"),
+            ("lyrics_local_directories", json!(null), "not_a_string"),
+            ("lyrics_retry_budget", json!(11), "not_a_level"),
+            ("lyrics_retry_budget", json!(255), "not_a_level"),
+            ("lyrics_retry_budget", json!(-1), "not_a_level"),
+            ("lyrics_retry_budget", json!(5.5), "not_an_integer"),
+            ("lyrics_retry_budget", json!("five"), "not_an_integer"),
+            ("lyrics_retry_budget", json!(true), "not_an_integer"),
+            ("lyrics_retry_budget", json!(null), "not_an_integer"),
+            ("lyrics_retry_budget", json!([5]), "not_an_integer"),
             ("lyrics_unknown_knob", json!(1), "unknown_key"),
             ("lyrics_", json!(1), "unknown_key"),
             ("lyrics_foo_bar", json!("x"), "unknown_key"),
@@ -4931,6 +5469,18 @@ mod tests {
             "lyrics_alignment",
             "lyrics_center_last_only",
             "lyrics_animate_centering",
+            "lyrics_source_netease",
+            "lyrics_source_qq",
+            "lyrics_source_kugou",
+            "lyrics_source_soda",
+            "lyrics_prefer_word_by_word",
+            "lyrics_online_rule",
+            "lyrics_source_priority",
+            "lyrics_pipeline_v2",
+            "lyrics_local_directories",
+            "lyrics_local_mode",
+            "lyrics_bilingual_coexist",
+            "lyrics_retry_budget",
         ];
 
         // 默认值。
@@ -4962,6 +5512,20 @@ mod tests {
         assert_eq!(c["lyrics_alignment"], "left");
         assert_eq!(c["lyrics_center_last_only"], false);
         assert_eq!(c["lyrics_animate_centering"], true);
+        // v15 默认：网易云 + QQ 开，酷狗/汽水默认关；规则默认 / 优先级空 / 管线开 /
+        // 本地目录空 / 本地库仅兜底 / 译文音译并存开 / 重试预算 0（默认上限 10 次）。
+        assert_eq!(c["lyrics_source_netease"], true);
+        assert_eq!(c["lyrics_source_qq"], true);
+        assert_eq!(c["lyrics_source_kugou"], false);
+        assert_eq!(c["lyrics_source_soda"], false);
+        assert_eq!(c["lyrics_prefer_word_by_word"], true);
+        assert_eq!(c["lyrics_online_rule"], "default");
+        assert_eq!(c["lyrics_source_priority"], "");
+        assert_eq!(c["lyrics_pipeline_v2"], true);
+        assert_eq!(c["lyrics_local_directories"], "");
+        assert_eq!(c["lyrics_local_mode"], "fallback_only");
+        assert_eq!(c["lyrics_bilingual_coexist"], true);
+        assert_eq!(c["lyrics_retry_budget"], 0);
         let config_obj = c.as_object().expect("config object");
         for key in all_keys {
             assert!(config_obj.contains_key(key), "state.config missing lyrics key {key}");
@@ -4999,6 +5563,20 @@ mod tests {
             ("lyrics_alignment", json!("right")),
             ("lyrics_center_last_only", json!(true)),
             ("lyrics_animate_centering", json!(false)),
+            ("lyrics_source_netease", json!(false)),
+            ("lyrics_source_kugou", json!(true)),
+            ("lyrics_source_soda", json!(true)),
+            ("lyrics_prefer_word_by_word", json!(false)),
+            ("lyrics_online_rule", json!("sequential")),
+            ("lyrics_source_priority", json!("soda, kugou, qq")),
+            ("lyrics_pipeline_v2", json!(false)),
+            (
+                "lyrics_local_directories",
+                json!("  D:\\Lyrics ; E:\\More\r\nD:\\Lyrics\n"),
+            ),
+            ("lyrics_local_mode", json!("first")),
+            ("lyrics_bilingual_coexist", json!(false)),
+            ("lyrics_retry_budget", json!(7)),
         ];
         for (key, raw) in &custom {
             assert_eq!(apply_lyrics_set(&mut config, key, raw), Ok(()), "{key}={raw}");
@@ -5030,6 +5608,19 @@ mod tests {
         assert_eq!(c["lyrics_alignment"], "right");
         assert_eq!(c["lyrics_center_last_only"], true);
         assert_eq!(c["lyrics_animate_centering"], false);
+        // v15 自定义值：state 按归一化规则回读（来源固定顺序 / 优先级归一化文本 / 本地目录每行一个）。
+        assert_eq!(c["lyrics_source_netease"], false);
+        assert_eq!(c["lyrics_source_qq"], true);
+        assert_eq!(c["lyrics_source_kugou"], true);
+        assert_eq!(c["lyrics_source_soda"], true);
+        assert_eq!(c["lyrics_prefer_word_by_word"], false);
+        assert_eq!(c["lyrics_online_rule"], "sequential");
+        assert_eq!(c["lyrics_source_priority"], "soda,kugou,qq");
+        assert_eq!(c["lyrics_pipeline_v2"], false);
+        assert_eq!(c["lyrics_local_directories"], "D:\\Lyrics\nE:\\More");
+        assert_eq!(c["lyrics_local_mode"], "first");
+        assert_eq!(c["lyrics_bilingual_coexist"], false);
+        assert_eq!(c["lyrics_retry_budget"], 7);
     }
 
     /// P1：effective JSON 语义 —— `center_last_only` 不再改变主轴对齐，只在交叉轴（两行间）居中。
@@ -5099,6 +5690,16 @@ mod tests {
         config.lyrics.layout.alignment = LyricAlignment::Right;
         config.lyrics.layout.center_last_only = true;
         config.lyrics.layout.animate_centering = false;
+        // v15：来源 / 本地库模式 / 双语 / 重试预算 / v2 管线改成非默认值；本地目录是用户数据。
+        config.lyrics.sources.enabled = vec!["qq".to_string(), "kugou".to_string(), "soda".to_string()];
+        config.lyrics.sources.priority = vec!["soda".to_string(), "qq".to_string()];
+        config.lyrics.sources.online_rule = LyricsOnlineRule::ParallelFirstAvailable;
+        config.lyrics.sources.prefer_word_by_word = false;
+        config.lyrics.local.directories = vec!["D:\\Lyrics".to_string(), "E:\\More Lyrics".to_string()];
+        config.lyrics.local.mode = LyricsLocalMode::First;
+        config.lyrics.bilingual.keep_translation_with_romanization = false;
+        config.lyrics.retry_budget = 7;
+        config.lyrics.pipeline_v2 = false;
         // 非歌词页字段（布局页 / 外观页 / 其它配置）也改成非默认值，复位后必须原样保留。
         config.lyrics.spacing.cover_spectrum_gap_epx = 9;
         config.lyrics.spacing.spectrum_lyrics_gap_epx = 7;
@@ -5126,11 +5727,19 @@ mod tests {
         expected.lyrics.layout = LyricsLayoutConfig::default();
         expected.lyrics.cache_no_lyrics = true;
         expected.lyrics.motion = LyricsMotionConfig::default();
+        expected.lyrics.sources = LyricsSourcesConfig::default();
+        expected.lyrics.local.mode = LyricsLocalMode::FallbackOnly;
+        expected.lyrics.bilingual = LyricsBilingualConfig::default();
+        expected.lyrics.retry_budget = 0;
+        expected.lyrics.pipeline_v2 = true;
+        // 本地目录不参与复位：expected 沿用 before 的用户目录。
+        expected.lyrics.local.directories = before.lyrics.local.directories.clone();
 
         assert!(reset_lyrics_page(&mut config), "有字段变化 → changed=true");
         assert_eq!(
             config, expected,
-            "只复位歌词页 8 组字段（含 v2.1 B3 移入的 lyrics.motion）"
+            "只复位歌词页字段（含 v2.1 B3 移入的 lyrics.motion 与 v15 的 sources/local.mode/bilingual/retry_budget/pipeline_v2），\
+             本地目录 local.directories 保留"
         );
         // 布局页 / 外观页 / 其它配置逐项点名，避免 expected 构造笔误掩盖问题。
         assert_eq!(config.lyrics.spacing, before.lyrics.spacing);
@@ -5156,6 +5765,18 @@ mod tests {
         assert_eq!(config.lyrics.layout.alignment, LyricAlignment::Left);
         assert_eq!(config.lyrics.karaoke.lit_opacity, 100);
         assert_eq!(config.lyrics.karaoke.rest_opacity, 80);
+        // v15：来源 / 双语 / 管线 / 重试预算 / 本地库模式回默认；用户本地目录原样保留。
+        assert_eq!(config.lyrics.sources, defaults.sources);
+        assert_eq!(config.lyrics.local.mode, defaults.local.mode);
+        assert_eq!(config.lyrics.bilingual, defaults.bilingual);
+        assert_eq!(config.lyrics.retry_budget, defaults.retry_budget);
+        assert_eq!(config.lyrics.pipeline_v2, defaults.pipeline_v2);
+        assert_eq!(
+            config.lyrics.local.directories,
+            vec!["D:\\Lyrics".to_string(), "E:\\More Lyrics".to_string()],
+            "重置歌词页不得清空或改写用户的本地歌词目录"
+        );
+        assert_eq!(config.lyrics.local.directories, before.lyrics.local.directories);
 
         // 已是默认值：再复位一次不产生变化。
         let after_reset = config.clone();
@@ -5167,6 +5788,8 @@ mod tests {
         assert!(!reset_lyrics_page(&mut config));
         assert_eq!(config, before_hover);
         assert!(!config.lyrics.hover_time);
+        // 仅剩本地目录非默认时，reset 也不得把它清掉。
+        assert_eq!(config.lyrics.local.directories, before.lyrics.local.directories);
     }
 
     #[test]
@@ -5183,6 +5806,13 @@ mod tests {
             "lyrics_offline",
             "lyrics_cache_no_lyrics",
             "lyrics_center_last_only",
+            "lyrics_source_netease",
+            "lyrics_source_qq",
+            "lyrics_source_kugou",
+            "lyrics_source_soda",
+            "lyrics_prefer_word_by_word",
+            "lyrics_pipeline_v2",
+            "lyrics_bilingual_coexist",
         ] {
             assert!(
                 WEB_SETTINGS_HTML.contains(&format!("data-key=\"{key}\"")),
@@ -5249,6 +5879,462 @@ mod tests {
             WEB_SETTINGS_HTML.contains("id=\"reset-lyrics\""),
             "embedded page missing lyrics reset button"
         );
+    }
+
+    // ---- 歌词升级 v15（v2.8.0）：来源与本地歌词的新键 / 状态回读 / 重置 / 页面标记 ------------
+
+    fn lyrics_v15_meta() -> Meta {
+        Meta {
+            hwnd: 0,
+            created: Instant::now(),
+            runtime_version: "test".to_string(),
+            debug_port: None,
+            theme_dark: true,
+        }
+    }
+
+    fn lyrics_v15_state(config: &meowody_core::Config, reason: &str) -> serde_json::Value {
+        serde_json::from_str(&build_state_json(
+            config,
+            &lyrics_v15_meta(),
+            true,
+            false,
+            &SaveState::Saved,
+            reason,
+        ))
+        .expect("valid json")
+    }
+
+    #[test]
+    fn lyrics_v15_source_and_rule_controls_roundtrip_and_readback() {
+        use serde_json::json;
+        let mut config = meowody_core::Config::default();
+
+        // 默认 state 回读：网易云 + QQ 开启，酷狗/汽水默认关，逐字优先开，规则默认，优先级空。
+        let value = lyrics_v15_state(&config, "ready");
+        let c = &value["config"];
+        assert_eq!(c["lyrics_source_netease"], true);
+        assert_eq!(c["lyrics_source_qq"], true);
+        assert_eq!(c["lyrics_source_kugou"], false);
+        assert_eq!(c["lyrics_source_soda"], false);
+        assert_eq!(c["lyrics_prefer_word_by_word"], true);
+        assert_eq!(c["lyrics_online_rule"], "default");
+        assert_eq!(c["lyrics_source_priority"], "");
+
+        // 来源开关：按任意顺序打开酷狗/汽水后，enabled 仍是 netease,qq,kugou,soda 稳定顺序；
+        // 关闭 QQ 后剩余项顺序不变。
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_soda", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(config.lyrics.sources.enabled, vec!["netease", "qq", "soda"]);
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_kugou", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec!["netease", "qq", "kugou", "soda"],
+            "来源启用列表始终按 netease,qq,kugou,soda 稳定排序"
+        );
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_source_qq", &json!(false)), Ok(()));
+        assert_eq!(config.lyrics.sources.enabled, vec!["netease", "kugou", "soda"]);
+        // 0/1 数字协议沿用 json_to_bool。
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_netease", &json!(0)),
+            Ok(())
+        );
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_source_soda", &json!(1)), Ok(()));
+        assert_eq!(config.lyrics.sources.enabled, vec!["kugou", "soda"]);
+
+        // 逐字优先 / 在线规则 / 来源优先级。
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_prefer_word_by_word", &json!(false)),
+            Ok(())
+        );
+        assert!(!config.lyrics.sources.prefer_word_by_word);
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_online_rule", &json!("parallel_first_available")),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.sources.online_rule,
+            LyricsOnlineRule::ParallelFirstAvailable
+        );
+        assert_eq!(
+            apply_lyrics_set(
+                &mut config,
+                "lyrics_source_priority",
+                &json!("kugou, netease, kugou, bad, soda")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.sources.priority,
+            vec!["kugou", "netease", "soda"],
+            "优先级保留首次出现顺序，去重、trim、丢弃非法 ID"
+        );
+
+        // 状态回读与配置一致。
+        let value = lyrics_v15_state(&config, "apply");
+        let c = &value["config"];
+        assert_eq!(c["lyrics_source_netease"], false);
+        assert_eq!(c["lyrics_source_qq"], false);
+        assert_eq!(c["lyrics_source_kugou"], true);
+        assert_eq!(c["lyrics_source_soda"], true);
+        assert_eq!(c["lyrics_prefer_word_by_word"], false);
+        assert_eq!(c["lyrics_online_rule"], "parallel_first_available");
+        assert_eq!(c["lyrics_source_priority"], "kugou,netease,soda");
+
+        // 非法值拒绝且不改配置。
+        let before = config.clone();
+        for (key, raw, reason) in [
+            ("lyrics_online_rule", json!("bogus"), "unknown_value"),
+            ("lyrics_online_rule", json!("DEFAULT"), "unknown_value"),
+            ("lyrics_online_rule", json!(3), "not_a_string"),
+            ("lyrics_online_rule", json!(null), "not_a_string"),
+            ("lyrics_source_priority", json!(true), "not_a_string"),
+            ("lyrics_source_priority", json!(["qq"]), "not_a_string"),
+            ("lyrics_source_kugou", json!("on"), "not_a_bool"),
+            ("lyrics_source_soda", json!(null), "not_a_bool"),
+            ("lyrics_source_priority_x", json!("x"), "unknown_key"),
+            ("lyrics_prefer_word_by_word", json!(null), "not_a_bool"),
+        ] {
+            assert_eq!(apply_lyrics_set(&mut config, key, &raw), Err(reason), "{key}={raw}");
+            assert_eq!(config, before, "rejected {key}={raw} must not touch config");
+        }
+
+        // 空优先级文本 = 清空（回到默认注册顺序）。
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_source_priority", &json!("  , ; ")),
+            Ok(())
+        );
+        assert!(config.lyrics.sources.priority.is_empty());
+
+        // 全部来源关闭后 enabled 为空列表，state 回读四个来源均为 false。
+        for key in [
+            "lyrics_source_kugou",
+            "lyrics_source_soda",
+            "lyrics_source_netease",
+            "lyrics_source_qq",
+        ] {
+            assert_eq!(apply_lyrics_set(&mut config, key, &json!(false)), Ok(()), "{key}");
+        }
+        assert!(config.lyrics.sources.enabled.is_empty());
+        let value = lyrics_v15_state(&config, "apply");
+        let c = &value["config"];
+        assert_eq!(c["lyrics_source_netease"], false);
+        assert_eq!(c["lyrics_source_qq"], false);
+        assert_eq!(c["lyrics_source_kugou"], false);
+        assert_eq!(c["lyrics_source_soda"], false);
+    }
+
+    #[test]
+    fn lyrics_v15_local_bilingual_pipeline_and_retry_roundtrip_readback() {
+        use serde_json::json;
+        let mut config = meowody_core::Config::default();
+
+        // 默认 state 回读：v2 管线开、译文音译并存开、本地目录空、本地库仅兜底、重试预算 0。
+        let value = lyrics_v15_state(&config, "ready");
+        let c = &value["config"];
+        assert_eq!(c["lyrics_pipeline_v2"], true);
+        assert_eq!(c["lyrics_bilingual_coexist"], true);
+        assert_eq!(c["lyrics_local_directories"], "");
+        assert_eq!(c["lyrics_local_mode"], "fallback_only");
+        assert_eq!(c["lyrics_retry_budget"], 0);
+
+        // v2 管线灰度开关 / 译文+音译并存开关往返。
+        for requested in [false, true, false] {
+            assert_eq!(
+                apply_lyrics_set(&mut config, "lyrics_pipeline_v2", &json!(requested)),
+                Ok(())
+            );
+            assert_eq!(config.lyrics.pipeline_v2, requested);
+            assert_eq!(
+                apply_lyrics_set(&mut config, "lyrics_bilingual_coexist", &json!(requested)),
+                Ok(())
+            );
+            assert_eq!(config.lyrics.bilingual.keep_translation_with_romanization, requested);
+        }
+
+        // 本地目录：换行 / 分号混合拆分，trim、去空、去重；不校验目录是否存在（不存在的路径也原样保存）。
+        assert_eq!(
+            apply_lyrics_set(
+                &mut config,
+                "lyrics_local_directories",
+                &json!("  D:\\Lyrics ; E:\\Empty Dir\n\n; D:\\Lyrics \r\n  Z:\\不存在\\歌词  ")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            config.lyrics.local.directories,
+            vec!["D:\\Lyrics", "E:\\Empty Dir", "Z:\\不存在\\歌词"]
+        );
+        // 回读文本（textarea 每行一个）再用同样规则写回，得到完全相同的目录列表。
+        let readback = format_lyrics_local_directories(&config.lyrics.local.directories);
+        assert_eq!(readback, "D:\\Lyrics\nE:\\Empty Dir\nZ:\\不存在\\歌词");
+        let mut replayed = config.clone();
+        assert_eq!(
+            apply_lyrics_set(
+                &mut replayed,
+                "lyrics_local_directories",
+                &json!(format_lyrics_local_directories(&config.lyrics.local.directories))
+            ),
+            Ok(())
+        );
+        assert_eq!(replayed.lyrics.local.directories, config.lyrics.local.directories);
+
+        // 本地库模式三档往返。
+        for (wire, mode) in LYRICS_LOCAL_MODE_VALUES {
+            assert_eq!(apply_lyrics_set(&mut config, "lyrics_local_mode", &json!(wire)), Ok(()));
+            assert_eq!(config.lyrics.local.mode, mode);
+        }
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_local_mode", &json!("first")),
+            Ok(())
+        );
+
+        // 重试预算：非法值拒绝且不改配置（不夹取，与同页不透明度档位同风格）。
+        let before = config.clone();
+        for (raw, reason) in [
+            (json!(11), "not_a_level"),
+            (json!(255), "not_a_level"),
+            (json!(-1), "not_a_level"),
+            (json!(4.5), "not_an_integer"),
+            (json!("many"), "not_an_integer"),
+            (json!(null), "not_an_integer"),
+            (json!(true), "not_an_integer"),
+        ] {
+            assert_eq!(
+                apply_lyrics_set(&mut config, "lyrics_retry_budget", &raw),
+                Err(reason),
+                "lyrics_retry_budget={raw}"
+            );
+            assert_eq!(config, before, "非法重试预算 {raw} 不得改配置");
+        }
+        // 边界 0 与 10 合法。
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(10)), Ok(()));
+        assert_eq!(config.lyrics.retry_budget, 10);
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(0)), Ok(()));
+        assert_eq!(config.lyrics.retry_budget, 0);
+        assert_eq!(apply_lyrics_set(&mut config, "lyrics_retry_budget", &json!(6)), Ok(()));
+
+        // 状态回读（自定义值）。
+        let value = lyrics_v15_state(&config, "apply");
+        let c = &value["config"];
+        assert_eq!(c["lyrics_pipeline_v2"], false);
+        assert_eq!(c["lyrics_bilingual_coexist"], false);
+        assert_eq!(
+            c["lyrics_local_directories"],
+            "D:\\Lyrics\nE:\\Empty Dir\nZ:\\不存在\\歌词"
+        );
+        assert_eq!(c["lyrics_local_mode"], "first");
+        assert_eq!(c["lyrics_retry_budget"], 6);
+
+        // 非字符串目录文本 / 未知本地库模式拒绝且不改配置。
+        let before = config.clone();
+        for (key, raw, reason) in [
+            ("lyrics_local_directories", json!(42), "not_a_string"),
+            ("lyrics_local_directories", json!(null), "not_a_string"),
+            ("lyrics_local_mode", json!("always"), "unknown_value"),
+            ("lyrics_local_mode", json!(1), "not_a_string"),
+            ("lyrics_bilingual_coexist", json!("yes"), "not_a_bool"),
+            ("lyrics_pipeline_v2", json!([]), "not_a_bool"),
+        ] {
+            assert_eq!(apply_lyrics_set(&mut config, key, &raw), Err(reason), "{key}={raw}");
+            assert_eq!(config, before, "rejected {key}={raw} must not touch config");
+        }
+        // 空目录文本 = 清空本地目录。
+        assert_eq!(
+            apply_lyrics_set(&mut config, "lyrics_local_directories", &json!("")),
+            Ok(())
+        );
+        assert!(config.lyrics.local.directories.is_empty());
+    }
+
+    #[test]
+    fn lyrics_v15_reset_lyrics_page_resets_new_fields_but_keeps_local_directories() {
+        let mut config = meowody_core::Config::default();
+        config.lyrics.sources.enabled = vec!["qq".to_string(), "kugou".to_string(), "soda".to_string()];
+        config.lyrics.sources.priority = vec!["soda".to_string(), "qq".to_string()];
+        config.lyrics.sources.online_rule = LyricsOnlineRule::ParallelOrdered;
+        config.lyrics.sources.prefer_word_by_word = false;
+        config.lyrics.local.directories = vec!["D:\\My Lyrics".to_string(), "E:\\共享\\歌词".to_string()];
+        config.lyrics.local.mode = LyricsLocalMode::First;
+        config.lyrics.bilingual.keep_translation_with_romanization = false;
+        config.lyrics.retry_budget = 7;
+        config.lyrics.pipeline_v2 = false;
+        let dirs_before = config.lyrics.local.directories.clone();
+
+        assert_eq!(apply_page_reset(&mut config, "lyrics"), Some(true));
+        // sources / bilingual / pipeline_v2 / retry_budget / local.mode 复位默认。
+        assert_eq!(config.lyrics.sources, LyricsSourcesConfig::default());
+        assert_eq!(
+            config.lyrics.sources.enabled,
+            vec!["netease".to_string(), "qq".to_string()]
+        );
+        assert!(config.lyrics.sources.priority.is_empty());
+        assert_eq!(config.lyrics.sources.online_rule, LyricsOnlineRule::Default);
+        assert!(config.lyrics.sources.prefer_word_by_word);
+        assert_eq!(config.lyrics.local.mode, LyricsLocalMode::FallbackOnly);
+        assert_eq!(config.lyrics.bilingual, LyricsBilingualConfig::default());
+        assert!(config.lyrics.bilingual.keep_translation_with_romanization);
+        assert_eq!(config.lyrics.retry_budget, 0);
+        assert!(config.lyrics.pipeline_v2);
+        // 本地目录是用户数据：重置歌词页不得清空或改写。
+        assert_eq!(config.lyrics.local.directories, dirs_before);
+        assert_eq!(
+            config.lyrics.local.directories,
+            vec!["D:\\My Lyrics".to_string(), "E:\\共享\\歌词".to_string()]
+        );
+        // 只剩本地目录非默认：再次 reset lyrics 不产生变化（目录不在复位字段集合内）。
+        let after_reset = config.clone();
+        assert_eq!(apply_page_reset(&mut config, "lyrics"), Some(false));
+        assert_eq!(config, after_reset);
+        assert_eq!(config.lyrics.local.directories, dirs_before);
+    }
+
+    #[test]
+    fn lyrics_v15_html_exposes_sources_and_local_lyrics_controls() {
+        let html = WEB_SETTINGS_HTML;
+        // 区块标题 + 两个默认关的来源标注。
+        for needle in [
+            "id=\"lyrics-sources-title\"",
+            ">来源与本地歌词</h2>",
+            "酷狗音乐（默认关）",
+            "汽水音乐（默认关）",
+            "label-lyrics-source-netease",
+            "label-lyrics-source-qq",
+            "label-lyrics-source-kugou",
+            "label-lyrics-source-soda",
+            "label-lyrics-prefer-word-by-word",
+            "label-lyrics-pipeline-v2",
+            "label-lyrics-bilingual-coexist",
+        ] {
+            assert!(html.contains(needle), "embedded page missing {needle}");
+        }
+        // 新增布尔开关：唯一，沿用 data-key（switchInputs → state.config 同名回填 → postLyrics）。
+        for key in [
+            "lyrics_source_netease",
+            "lyrics_source_qq",
+            "lyrics_source_kugou",
+            "lyrics_source_soda",
+            "lyrics_prefer_word_by_word",
+            "lyrics_pipeline_v2",
+            "lyrics_bilingual_coexist",
+        ] {
+            assert_eq!(
+                html.matches(&format!("type=\"checkbox\" data-key=\"{key}\"")).count(),
+                1,
+                "embedded page lyrics switch data-key={key} 应恰好 1 个"
+            );
+        }
+        // 两个下拉：按钮 + 标签 + 菜单 + 全部选项，线值与后端枚举一致。
+        for id in [
+            "lyrics-online-rule-button",
+            "lyrics-online-rule-label",
+            "lyrics-online-rule-menu",
+            "lyrics-local-mode-button",
+            "lyrics-local-mode-label",
+            "lyrics-local-mode-menu",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "embedded page missing id={id}");
+        }
+        for (wire, _) in LYRICS_ONLINE_RULE_VALUES {
+            assert!(
+                html.contains(&format!("data-lyrics-online-rule=\"{wire}\"")),
+                "embedded page missing online rule option {wire}"
+            );
+        }
+        for (wire, _) in LYRICS_LOCAL_MODE_VALUES {
+            assert!(
+                html.contains(&format!("data-lyrics-local-mode=\"{wire}\"")),
+                "embedded page missing local mode option {wire}"
+            );
+        }
+        // 文本 / 数字输入：走 data-lyrics-text / data-lyrics-number，不得占用 data-key
+        // （否则会被 switchInputs 当成复选框回填）。
+        for (hook, key) in [
+            ("data-lyrics-text=\"lyrics_source_priority\"", "lyrics_source_priority"),
+            (
+                "data-lyrics-text=\"lyrics_local_directories\"",
+                "lyrics_local_directories",
+            ),
+            ("data-lyrics-number=\"lyrics_retry_budget\"", "lyrics_retry_budget"),
+        ] {
+            assert!(html.contains(hook), "embedded page missing input hook {hook}");
+            assert!(
+                !html.contains(&format!("data-key=\"{key}\"")),
+                "非布尔键 {key} 不得使用 data-key"
+            );
+        }
+        for id in [
+            "lyrics-source-priority-input",
+            "lyrics-local-directories-input",
+            "lyrics-retry-budget-input",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "embedded page missing id={id}");
+        }
+        assert!(
+            html.contains("placeholder=\"每行一个目录\""),
+            "本地目录输入框需提示每行一个目录"
+        );
+        // 重试预算 number 输入约束 0–10。
+        let retry_anchor = html
+            .find("id=\"lyrics-retry-budget-input\"")
+            .expect("embedded page missing retry budget input");
+        let retry_start = html[..retry_anchor].rfind('<').expect("retry input tag start");
+        let retry_end = retry_anchor + html[retry_anchor..].find('>').expect("retry input tag end");
+        let retry_tag = &html[retry_start..=retry_end];
+        for needle in [
+            "type=\"number\"",
+            "min=\"0\"",
+            "max=\"10\"",
+            "step=\"1\"",
+            "data-lyrics-number=\"lyrics_retry_budget\"",
+        ] {
+            assert!(
+                retry_tag.contains(needle),
+                "retry budget input 缺少 {needle}：{retry_tag}"
+            );
+        }
+        // JS 接线：下拉走 wireLyricsMenu 并返回对应 set 键；文本/数字输入 change 时走 postLyrics；
+        // 状态回填在 applyLyrics 中；搜索索引 / 自检快照同步登记新控件。
+        for needle in [
+            "wireLyricsMenu(lyricsOnlineRuleButton, lyricsOnlineRuleMenu, lyricsOnlineRuleOptions",
+            "wireLyricsMenu(lyricsLocalModeButton, lyricsLocalModeMenu, lyricsLocalModeOptions",
+            "return ['lyrics_online_rule', opt.getAttribute('data-lyrics-online-rule')]",
+            "return ['lyrics_local_mode', opt.getAttribute('data-lyrics-local-mode')]",
+            "postLyrics(input.getAttribute('data-lyrics-text'), input.value)",
+            "postLyrics(key, parsed)",
+            "var LYRICS_ONLINE_RULE_LABELS = ",
+            "var LYRICS_LOCAL_MODE_LABELS = ",
+            "data-lyrics-online-rule",
+            "data-lyrics-local-mode",
+            "si('lyrics-source-kugou'",
+            "si('lyrics-local-directories'",
+            "si('lyrics-online-rule'",
+            "si('lyrics-retry-budget'",
+            "onlineRuleText:",
+            "localModeText:",
+            "sourcePriority:",
+            "localDirectories:",
+            "retryBudget:",
+        ] {
+            assert!(html.contains(needle), "embedded page missing JS hook {needle}");
+        }
+        // 自检快照 lyricsSwitchKeys 登记新布尔开关。
+        for key in [
+            "lyrics_source_netease",
+            "lyrics_source_qq",
+            "lyrics_source_kugou",
+            "lyrics_source_soda",
+            "lyrics_prefer_word_by_word",
+            "lyrics_pipeline_v2",
+            "lyrics_bilingual_coexist",
+        ] {
+            assert!(html.contains(&format!("'{key}'")), "lyricsSwitchKeys 缺少 {key}");
+        }
     }
 
     // ---- 批次 10：搜索、恢复默认撤销、全量恢复与保存回执 -----------------------------------

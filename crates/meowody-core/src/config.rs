@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 /// v12：批次 8 媒体条颜色与应用主题彻底解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比）。
 /// v13：设置窗口背景三档（玻璃 / 磨砂 / 不透明，默认磨砂；实时底图 Phase A）。
 /// v14：SMTC 通用多会话目录的「播放来源」选择策略与白名单（默认自动、不过滤；v2.7.0 · S6）。
-pub const CONFIG_VERSION: u32 = 14;
+/// v15：歌词子系统升级（歌词升级 L6）：在线源启用集/优先级/逐字优先/在线规则、本地歌词目录与模式、
+/// 译文+音译并存、失败重试预算、歌词 v2 管线本地灰度开关。旧文件缺字段时由 serde 补齐默认值
+/// （网易云+QQ 默认开、酷狗/汽水默认关、无本地目录、重试预算 0=默认、v2 管线开）。
+pub const CONFIG_VERSION: u32 = 15;
 
 /// 歌词当前行字号的取值区间（Epx，按 96dpi 基准）。
 ///
@@ -973,6 +976,103 @@ impl Default for LyricsTextConfig {
     }
 }
 
+/// 在线歌词源 ID：网易云音乐（默认开）。
+pub const LYRICS_SOURCE_NETEASE: &str = "netease";
+/// 在线歌词源 ID：QQ 音乐（默认开）。
+pub const LYRICS_SOURCE_QQ: &str = "qq";
+/// 在线歌词源 ID：酷狗音乐（默认关，可在设置手动开启）。
+pub const LYRICS_SOURCE_KUGOU: &str = "kugou";
+/// 在线歌词源 ID：汽水音乐（默认关，可在设置手动开启）。
+pub const LYRICS_SOURCE_SODA: &str = "soda";
+
+/// 多源在线取词规则（对应 AF `OnlineRule`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsOnlineRule {
+    /// 默认：播放源亲和 + 逐字优先 + 提前收口。
+    #[default]
+    Default,
+    /// 按顺序逐个尝试，直到拿到可用正文。
+    Sequential,
+    /// 并行请求、按优先级顺序采纳。
+    ParallelOrdered,
+    /// 并行请求、首个可用结果胜出。
+    ParallelFirstAvailable,
+}
+
+/// 本地歌词库模式（三级；对应 AF `LocalMode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsLocalMode {
+    /// 关闭本地库。
+    Disabled,
+    /// 仅在线没有正文时用本地兜底。
+    #[default]
+    FallbackOnly,
+    /// 高置信本地结果优先于在线。
+    First,
+}
+
+/// 在线歌词源设置（歌词升级 L2/L6）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsSourcesConfig {
+    /// 启用的来源 ID 列表；默认只开网易云 + QQ，酷狗/汽水需手动开启。
+    pub enabled: Vec<String>,
+    /// 手动优先级（来源 ID，从高到低；空 = 默认注册顺序）。
+    pub priority: Vec<String>,
+    /// 多源在线规则。
+    pub online_rule: LyricsOnlineRule,
+    /// 逐字优先（有逐字的高分结果优先于纯 LRC）。
+    pub prefer_word_by_word: bool,
+}
+
+impl Default for LyricsSourcesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: vec![LYRICS_SOURCE_NETEASE.to_owned(), LYRICS_SOURCE_QQ.to_owned()],
+            priority: Vec::new(),
+            online_rule: LyricsOnlineRule::Default,
+            prefer_word_by_word: true,
+        }
+    }
+}
+
+/// 本地歌词库设置（歌词升级 L4/L6）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsLocalConfig {
+    /// 本地歌词目录列表（递归扫描；空 = 不扫描）。
+    pub directories: Vec<String>,
+    /// 本地库模式（关闭 / 仅兜底 / 优先）。
+    pub mode: LyricsLocalMode,
+}
+
+impl Default for LyricsLocalConfig {
+    fn default() -> Self {
+        Self {
+            directories: Vec::new(),
+            mode: LyricsLocalMode::FallbackOnly,
+        }
+    }
+}
+
+/// 双语显示设置（歌词升级 L4/L6）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsBilingualConfig {
+    /// 译文与音译并存（两者都有时都可作为独立第二行候选；关 = 旧的互斥单选）。
+    pub keep_translation_with_romanization: bool,
+}
+
+impl Default for LyricsBilingualConfig {
+    fn default() -> Self {
+        Self {
+            keep_translation_with_romanization: true,
+        }
+    }
+}
+
 /// 歌词设置（FR-5 / AC-NF7.4）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1000,6 +1100,16 @@ pub struct LyricsConfig {
     pub cache_no_lyrics: bool,
     /// 悬停媒体条时是否显示「当前时间 / 总时长」（v10）。默认关、不常驻。
     pub hover_time: bool,
+    /// 在线歌词源设置（v15）。
+    pub sources: LyricsSourcesConfig,
+    /// 本地歌词库设置（v15）。
+    pub local: LyricsLocalConfig,
+    /// 双语显示设置（v15）。
+    pub bilingual: LyricsBilingualConfig,
+    /// 失败重试预算（v15）：0 = 使用默认上限 10 次；更大值夹到 10。
+    pub retry_budget: u8,
+    /// 歌词 v2 管线本地灰度开关（v15）：默认开；关 = 回退旧版单源取词路径（仅本地回退，无远程配置）。
+    pub pipeline_v2: bool,
 }
 
 // `LyricsConfig::default` 必须手写：derive 会给 `enabled = false`，
@@ -1017,6 +1127,11 @@ impl Default for LyricsConfig {
             motion: LyricsMotionConfig::default(),
             cache_no_lyrics: true,
             hover_time: false,
+            sources: LyricsSourcesConfig::default(),
+            local: LyricsLocalConfig::default(),
+            bilingual: LyricsBilingualConfig::default(),
+            retry_budget: 0,
+            pipeline_v2: true,
         }
     }
 }
@@ -1685,6 +1800,14 @@ impl Config {
                     // （自动选择、不过滤任何来源）；手选来源保存在 [media_sources].manual_source。
                     steps.push("v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".into());
                 }
+                14 => {
+                    // v14→v15：歌词子系统升级。旧文件缺字段时由 serde 补默认值：
+                    // 在线源默认启用网易云 + QQ（酷狗/汽水默认关）、默认规则、逐字优先开、
+                    // 本地目录为空、译文+音译并存开、重试预算 0（= 默认上限 10）、v2 管线开。
+                    steps.push(
+                        "v14→v15：新增歌词多源/本地库/双语/重试预算/管线灰度设置（默认网易云+QQ，酷狗/汽水关，其余取默认值）".into(),
+                    );
+                }
                 other => {
                     // 走到这里说明迁移表漏了一档：不静默跳过，明确记下来。
                     steps.push(format!("v{other}→v{}：无已知迁移步骤，按默认值补齐", other + 1));
@@ -1806,6 +1929,57 @@ impl Config {
             ));
         }
 
+        // 歌词升级 v15：在线源白名单/去重、优先级去重、重试预算夹取、本地目录去空白去重。
+        {
+            let valid = [
+                LYRICS_SOURCE_NETEASE,
+                LYRICS_SOURCE_QQ,
+                LYRICS_SOURCE_KUGOU,
+                LYRICS_SOURCE_SODA,
+            ];
+            let mut seen: Vec<String> = Vec::new();
+            let mut cleaned: Vec<String> = Vec::new();
+            for id in &self.lyrics.sources.enabled {
+                let id = id.trim().to_ascii_lowercase();
+                if valid.contains(&id.as_str()) && !seen.contains(&id) {
+                    seen.push(id.clone());
+                    cleaned.push(id);
+                }
+            }
+            if cleaned != self.lyrics.sources.enabled {
+                self.lyrics.sources.enabled = cleaned;
+                fixes.push("歌词在线源启用列表含未知/重复项，已规范化为合法来源 ID 并去重".into());
+            }
+            let mut seen: Vec<String> = Vec::new();
+            let mut cleaned: Vec<String> = Vec::new();
+            for id in &self.lyrics.sources.priority {
+                let id = id.trim().to_ascii_lowercase();
+                if valid.contains(&id.as_str()) && !seen.contains(&id) {
+                    seen.push(id.clone());
+                    cleaned.push(id);
+                }
+            }
+            if cleaned != self.lyrics.sources.priority {
+                self.lyrics.sources.priority = cleaned;
+                fixes.push("歌词来源优先级含未知/重复项，已规范化为合法来源 ID 并去重".into());
+            }
+            if self.lyrics.retry_budget > 10 {
+                self.lyrics.retry_budget = 10;
+                fixes.push("歌词失败重试预算越界，已夹到上限 10 次".into());
+            }
+            let mut dirs: Vec<String> = Vec::new();
+            for dir in &self.lyrics.local.directories {
+                let dir = dir.trim().to_string();
+                if !dir.is_empty() && !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            if dirs != self.lyrics.local.directories {
+                self.lyrics.local.directories = dirs;
+                fixes.push("歌词本地目录列表含空项/重复项或首尾空白，已去除".into());
+            }
+        }
+
         // 批次 5：任务栏磨砂背景。非法风格回落中性；浓度 / 纹理透明度越界夹回，逐项记一笔。
         let background_before = self.background;
         let _ = self.background.clamp();
@@ -1861,6 +2035,48 @@ impl Config {
 mod tests {
     use super::*;
 
+    #[test]
+    fn v15_defaults_and_v14_migration_keep_new_lyrics_settings() {
+        let c = Config::default();
+        assert_eq!(c.lyrics.sources.enabled, vec!["netease".to_string(), "qq".to_string()]);
+        assert!(c.lyrics.sources.priority.is_empty());
+        assert_eq!(c.lyrics.sources.online_rule, LyricsOnlineRule::Default);
+        assert!(c.lyrics.sources.prefer_word_by_word);
+        assert!(c.lyrics.local.directories.is_empty());
+        assert_eq!(c.lyrics.local.mode, LyricsLocalMode::FallbackOnly);
+        assert!(c.lyrics.bilingual.keep_translation_with_romanization);
+        assert_eq!(c.lyrics.retry_budget, 0);
+        assert!(c.lyrics.pipeline_v2);
+        let mut old: Config = toml::from_str("version = 14\ntheme = \"dark\"\n[lyrics]\nenabled = true\n").unwrap();
+        let m = old.migrate();
+        assert!(matches!(m, Migration::Upgraded { from: 14, .. }), "{m:?}");
+        assert_eq!(old.version, CONFIG_VERSION);
+        assert_eq!(
+            old.lyrics.sources.enabled,
+            vec!["netease".to_string(), "qq".to_string()]
+        );
+        assert!(old.lyrics.pipeline_v2);
+        assert!(old.lyrics.bilingual.keep_translation_with_romanization);
+        assert_eq!(old.lyrics.local.mode, LyricsLocalMode::FallbackOnly);
+        // 非法来源/优先级/重试预算/目录在 validate 中被规范化并记录原因。
+        let mut dirty = Config::default();
+        dirty.lyrics.sources.enabled = vec!["netease".into(), "lrclib".into(), "netease".into(), "kugou".into()];
+        dirty.lyrics.sources.priority = vec!["soda".into(), "unknown".into(), "soda".into()];
+        dirty.lyrics.retry_budget = 99;
+        dirty.lyrics.local.directories = vec![" C:\\Lyrics ".into(), "".into(), "C:\\Lyrics".into()];
+        // 注意：validate 只做白名单/去重/夹取，不判断目录是否存在。
+        let dirty_dirs = dirty.lyrics.local.directories.clone();
+        let fixes = dirty.validate();
+        assert!(!fixes.is_empty());
+        assert_eq!(
+            dirty.lyrics.sources.enabled,
+            vec!["netease".to_string(), "kugou".to_string()]
+        );
+        assert_eq!(dirty.lyrics.sources.priority, vec!["soda".to_string()]);
+        assert_eq!(dirty.lyrics.retry_budget, 10);
+        assert_eq!(dirty.lyrics.local.directories, vec!["C:\\Lyrics".to_string()]);
+        assert_ne!(dirty_dirs, dirty.lyrics.local.directories);
+    }
     #[test]
     fn default_is_documented_shape() {
         let c = Config::default();
@@ -2604,7 +2820,7 @@ mod tests {
         assert!(!b.coexist_hint_shown);
 
         // 常量钉死：这些是设置窗口默认档位与迁移文案里写的数字。
-        assert_eq!(CONFIG_VERSION, 14);
+        assert_eq!(CONFIG_VERSION, 15);
         assert_eq!(BACKGROUND_STRENGTH_MIN_PERCENT, 0);
         assert_eq!(BACKGROUND_STRENGTH_MAX_PERCENT, 100);
         assert_eq!(BACKGROUND_STRENGTH_DEFAULT_PERCENT, 32);
@@ -2799,7 +3015,9 @@ mod tests {
         let want12 = "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）";
         let want13 = "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）";
         let want14 = "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）";
-        assert_eq!(steps.len(), 7, "v7 差七档：{steps:?}");
+        let want15 =
+            "v14→v15：新增歌词多源/本地库/双语/重试预算/管线灰度设置（默认网易云+QQ，酷狗/汽水关，其余取默认值）";
+        assert_eq!(steps.len(), 8, "v7 差八档：{steps:?}");
         assert_eq!(steps[0], want);
         assert_eq!(steps[1], want9);
         assert_eq!(steps[2], want10);
@@ -2807,8 +3025,9 @@ mod tests {
         assert_eq!(steps[4], want12);
         assert_eq!(steps[5], want13);
         assert_eq!(steps[6], want14);
+        assert_eq!(steps[7], want15);
         assert_eq!(c.version, CONFIG_VERSION);
-        assert_eq!(c.version, 14);
+        assert_eq!(c.version, 15);
         // 迁移只改版本号与日志，不覆盖旧值。
         assert_eq!(c.theme, ThemeMode::Dark);
         assert_eq!(c.spectrum.band_count, 20);
@@ -2895,7 +3114,7 @@ mod tests {
         // 剩余开关默认：快捷键关、无歌词缓存开。
         assert!(!c.hotkeys.enabled);
         assert!(c.lyrics.cache_no_lyrics);
-        assert_eq!(CONFIG_VERSION, 14);
+        assert_eq!(CONFIG_VERSION, 15);
         assert_eq!(HotkeysConfig::default(), HotkeysConfig { enabled: false });
     }
 
@@ -2922,12 +3141,13 @@ mod tests {
                             .to_string(),
                         "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
                         "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
+                    "v14→v15：新增歌词多源/本地库/双语/重试预算/管线灰度设置（默认网易云+QQ，酷狗/汽水关，其余取默认值）".to_string(),
                     ]
                 );
             }
             _ => unreachable!(),
         }
-        assert_eq!(c.version, 14);
+        assert_eq!(c.version, 15);
         assert_eq!(c.theme, ThemeMode::Dark);
         assert!(c.lyrics.enabled);
     }
@@ -2942,7 +3162,7 @@ mod tests {
         assert!(!s.contains("cover_tint"), "已删除的染色开关不得再写回：{s}");
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back, c);
-        assert_eq!(back.version, 14);
+        assert_eq!(back.version, 15);
         // 缺字段的旧文件仍能读：按默认值补齐。
         let old: Config = toml::from_str("version = 8\n").unwrap();
         assert_eq!(old.hotkeys, HotkeysConfig::default());
@@ -3118,11 +3338,12 @@ bottom_wave = true
                     "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）".to_string(),
                     "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
                     "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
+                    "v14→v15：新增歌词多源/本地库/双语/重试预算/管线灰度设置（默认网易云+QQ，酷狗/汽水关，其余取默认值）".to_string(),
                 ]
             ),
             _ => unreachable!(),
         }
-        assert_eq!(c.version, 14);
+        assert_eq!(c.version, 15);
         assert_eq!(c.spectrum.style, SpectrumStyle::Area);
         assert!(c.spectrum.enabled);
         assert_eq!(c.spectrum.band_count, 24);
@@ -3176,6 +3397,7 @@ enabled = true
                     "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）".to_string(),
                     "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
                     "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
+                    "v14→v15：新增歌词多源/本地库/双语/重试预算/管线灰度设置（默认网易云+QQ，酷狗/汽水关，其余取默认值）".to_string(),
                 ]
             ),
             _ => unreachable!(),
@@ -3204,7 +3426,7 @@ enabled = true
 
         // 首次写回：只多出 version、[media_bar] 两键、hover_time 与 settings_backdrop。
         let out = toml::to_string_pretty(&c).unwrap();
-        assert!(out.contains("version = 14"), "{out}");
+        assert!(out.contains("version = 15"), "{out}");
         assert!(out.contains("[media_sources]"), "{out}");
         assert!(out.contains("settings_backdrop = \"frosted\""), "{out}");
         assert!(out.contains("[media_bar]"), "{out}");
@@ -3309,6 +3531,7 @@ enabled = true
                 steps: vec![
                     "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
                     "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
+                    "v14→v15：新增歌词多源/本地库/双语/重试预算/管线灰度设置（默认网易云+QQ，酷狗/汽水关，其余取默认值）".to_string(),
                 ]
             }
         );

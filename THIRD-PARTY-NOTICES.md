@@ -27,6 +27,45 @@ Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合�
 
 上述复用不改变 Lyricify-Lyrics-Helper（Apache-2.0）在第 2 节的归属，也不代表 Meowody 与 AmorFate 存在隶属、合作或背书关系。
 
+### 1.2 歌词子系统代码复用（GPL-3.0-only，commit `4551aff`，v2.8.0 起）
+
+自 v2.8.0 起，歌词子系统的解析底座、在线源纯解析、仲裁调度与纯视图算法复用/改编自 AF-Desktop commit `4551aff` 的 `crates/af-lyrics`、`apps/af-runtime/src/lyrics`、`crates/af-contract/src/lyrics.rs`、`apps/af-cli/src/lyrics/retrieval_replay.rs` 与 `crates/af-widgets/src/lyric_view.rs`。AF-Desktop 的版权归 AmorFate 及贡献者所有，按 GPL-3.0-only 许可使用；Meowody 的修改同样以 GPL-3.0-only 发布。每个复用/改编文件顶部均补有 `// SPDX-License-Identifier: GPL-3.0-only` 与“源自/改编自 af-desktop/AF-Desktop commit `4551aff` 的 <原路径>”注释，未改标为纯 YunQian 版权。已剥离 AF 的代理池、`crate::http`/tokio 服务宿主、自动更新、诊断包导出、进程内存读取、LRCLIB、Apple Music 译名二轮解析与 GPU 特效管线；保留 Meowody 的艺术家硬匹配、网易云三级端点链、竖排/渐隐/柔罩/海报兜底与「无逐字源不伪造」口径。
+
+**实际复用/改编 AF 文件清单（Meowody 路径 ← AF-Desktop 原路径，均位于 commit `4551aff`）：**
+
+统一歌词纯逻辑库（`crates/meowody-lyrics/src/af_lyrics/` ← `crates/af-lyrics/src/`）：
+- `mod.rs` ← `lib.rs`（限额与 `ParseError`、文档模型、伴随译文 500ms 容差；未移植 `lrclib.rs`、`netease.rs`、`simplified.rs`，其中简体归一改用 Meowody 既有的 opencc-jieba-rs 适配器 `af_lyrics/simplified.rs`）
+- `encoding.rs`、`html.rs`、`container.rs`、`container/qrc_cipher.rs`、`timed.rs`、`subtitles.rs`、`ttml.rs`、`bilingual.rs`、`content.rs`、`base64.rs`、`similarity.rs`、`online_metadata.rs`、`retrieval.rs`、`retrieval/tests.rs`、`arbitration.rs`、`local.rs`、`local/scoring.rs`、`local/tests.rs`、`qqmusic.rs`、`kugou.rs`、`kugou/tests.rs`、`soda.rs`、`soda/tests.rs`（同名文件一一对应）
+
+在线源匿名端点适配与取词编排（`crates/meowody-lyrics/src/`）：
+- `online/qqmusic.rs` ← `apps/af-runtime/src/lyrics/qqmusic.rs`（搜索 2s / 逐字 2.5s / songmid 回退 1.25s / 罗马音 6s 上限与匿名 GetSession 20 分钟缓存，改接 reqwest 与 Ticket 取消）
+- `online/kugou.rs` ← `apps/af-runtime/src/lyrics/kugou.rs`（搜索 2s、候选与 KRC 下载各 1.35s）
+- `online/soda.rs` ← `apps/af-runtime/src/lyrics/soda.rs`（搜索 2s、详情 2.5s）
+- `pipeline.rs` ← `apps/af-runtime/src/lyrics/coordinator.rs`（提前收口、逐字优先、1.5s 竞速窗口、ProvisionalSink 渐进发布、本地兜底的纯编排逻辑；不改 Meowody 状态机）
+- `worker.rs`、`lrc.rs`、`line_filter.rs` 中新增/改编部分 ← `crates/af-lyrics/src/retrieval.rs`、`lib.rs`、`content.rs`（词段模型、取消票据、2→30s 退避/10 次上限、64 条/4MiB 有词 LRU、update_provisional、信息行词表与头尾推断）
+- `document.rs` ← `crates/af-lyrics/src/lib.rs`（AF 文档模型到 Meowody `Lyrics` 的桥接与内容五态分类）
+- `diagnostics.rs` ← `crates/af-contract/src/lyrics.rs`（`Snapshot` / `Target` / `State` / `SourceTestResult` 契约与本地诊断渲染）
+- `retrieval_replay.rs` ← `apps/af-cli/src/lyrics/retrieval_replay.rs`（JSON fixture 确定性回放，提供 `src/fixtures/replay/*.json` 回归样本）
+
+歌词视图纯算法（`crates/meowody-render/`）：
+- `src/lyric_view.rs` ← `crates/af-widgets/src/lyric_view.rs`（弹簧积分另参考 `crates/af-motion/src/lib.rs`，对比度公式参考 `crates/af-skin/src/hct.rs`；词段/字形进度、长行慢滚、4 轴微动效、按需唤醒、对比度 ≥4.5、矮槽三级压缩，改为纯函数、不依赖 GPUI/AF 类型）
+- `src/text.rs`、`src/vertical.rs` 中新增/改编部分 ← 同文件的词段进度接入、自动对比度与矮槽布局辅助
+
+上述复用不改变第 2 节 Lyricify-Lyrics-Helper（Apache-2.0）的归属，两套署名并存。
+
+### 1.3 酷狗播放时钟代码复用（GPL-3.0-only，commit `4551aff`，v2.8.0 增强）
+
+为修正酷狗音乐在任务栏歌词与进度上的不同步（酷狗 SMTC `TimelineProperties` 在本机恒报 0），经用户明确授权放开「不读进程内存」限制（仅限酷狗播放位置同步），整体移植/改编了 AF-Desktop commit `4551aff` 的酷狗只读播放时钟。所有 Win32 调用均为只读（`ReadProcessMemory` / `VirtualQueryEx` / Toolhelp 模块枚举），不写进程内存、不注入、不读注册表或浏览器数据。文件头均保留 SPDX 与来源注释，原版权归 AmorFate 及贡献者所有：
+
+- `crates/meowody-media/src/kugou/adapter.rs` ← `apps/af-runtime/src/kugou.rs`（PE 构建指纹布局、双读一致校验、私有内存时长扫描、签名回退；按本机酷狗 `20.1.75.28047` 适配了主进程单例根指针校验与 `kgplayer.dll + 0x3949f8` 的 f64 秒进度读取）
+- `crates/meowody-media/src/kugou/media_kugou.rs` ← `apps/af-runtime/src/media/kugou.rs`（酷狗独立读数与 SMTC 优先合并）
+- `crates/meowody-media/src/kugou/independent.rs` ← `apps/af-runtime/src/media/independent.rs`（`SmtcFirstMerge`、`ProcessIdentity`、`Continuity` 合并状态机）
+- `crates/meowody-media/src/kugou/process_reader.rs` ← `apps/af-runtime/src/process_reader.rs`（只读句柄与模块快照）
+- `crates/meowody-media/src/kugou/process_info.rs` ← `apps/af-runtime/src/process_info.rs`（进程枚举与 PE 指纹辅助）
+- `crates/meowody-media/src/kugou/media_worker.rs` ← `apps/af-runtime/src/media_worker.rs`（100ms 单任务轮询，改为 `std::thread` 实现）
+- `crates/meowody-media/src/kugou/kugou_sig.rs` ← `crates/af-media/src/kugou_sig.rs`（酷狗 x64 PE32+ 模块内存布局签名解析）
+- `crates/meowody-media/src/kugou/contract_media.rs` ← `crates/af-contract/src/media.rs`（`MediaSession` / `Timeline` / `Playback` / `Track` 等数据结构）
+
 ## 2. 参考实现
 
 ### Lyricify-Lyrics-Helper（Apache-2.0）
@@ -35,7 +74,7 @@ Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合�
 
 ### 歌词来源
 
-在线歌词搜索功能通过公开接口访问第三方歌词服务（目前仅适配网易云音乐，其他音乐软件尚未适配；代码中保留了其他歌词来源的实验性实现）。这些服务的名称、歌词内容与相关数据的权利归各自权利人所有；本项目不声称对这些内容拥有任何权利。第三方接口可能变更、限流或不可用，本项目不保证检索结果长期可用。项目本身不内置任何歌词内容。
+在线歌词搜索功能通过公开接口访问第三方歌词服务：默认启用网易云音乐与 QQ 音乐；酷狗音乐与汽水音乐已适配，默认关闭、可在设置中手动开启。这些服务的名称、歌词内容与相关数据的权利归各自权利人所有；本项目不声称对这些内容拥有任何权利。第三方接口可能变更、限流或不可用（酷狗/汽水等匿名端点在特定网络环境下可能返回空响应），本项目不保证检索结果长期可用。项目本身不内置任何歌词内容。
 
 ## 3. Rust 依赖组件
 

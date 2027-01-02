@@ -429,6 +429,8 @@ struct WorkerState {
     sequence: u64,
     last_good: Option<(Vec<WireSession>, Option<String>)>,
     diagnostics: Vec<(String, String)>,
+    /// 酷狗权威播放时钟（用户授权只读进程内存；仅影响酷狗会话的 WireTimeline）。
+    kugou_clock: crate::kugou::KugouClock,
 }
 
 impl WorkerState {
@@ -442,6 +444,7 @@ impl WorkerState {
             sequence: 0,
             last_good: None,
             diagnostics: Vec::new(),
+            kugou_clock: crate::kugou::KugouClock::start(),
         };
         state.ensure_catalog();
         state
@@ -661,6 +664,13 @@ impl WorkerState {
                 .any(|(view, entry)| view.generation != entry.revision.load(Ordering::Acquire))
         {
             return Err(capture_interrupted());
+        }
+        // 酷狗 SMTC 时间线恒 0：用 AF 移植的只读进程内存时钟覆盖（非阻塞取最新读数）。
+        for view in &mut views {
+            if let Some(timeline) = self.kugou_clock.timeline_for(view) {
+                tracing::debug!(title = %view.title, pos = timeline.position_ms, dur = timeline.duration_ms, "酷狗内存时间线覆盖");
+                view.timeline = timeline;
+            }
         }
         self.sequence = self.sequence.wrapping_add(1).max(1);
         for (view, entry) in views.iter_mut().zip(&mut self.sessions) {

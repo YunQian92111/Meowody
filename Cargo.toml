@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.7.0"
+version = "2.8.0"
 edition = "2024"
 rust-version = "1.92"      # 由 tray-icon/muda 决定，不要降
 license = "GPL-3.0-only"
@@ -33,13 +33,13 @@ repository = "https://github.com/YunQian92111/Meowody"
 # `wildcards = "deny"` 会判为通配依赖（M0 实测：allow-wildcard-paths 对
 # `{ workspace = true }` 继承的 path 依赖不生效）。带 version 后既是 path 依赖、
 # 又有精确版本区间，规则与发布用的约定一致。
-meowody-core = { version = "2.7.0", path = "crates/meowody-core" }
-meowody-win = { version = "2.7.0", path = "crates/meowody-win" }
-meowody-render = { version = "2.7.0", path = "crates/meowody-render" }
-meowody-media = { version = "2.7.0", path = "crates/meowody-media" }
-meowody-audio = { version = "2.7.0", path = "crates/meowody-audio" }
-meowody-lyrics = { version = "2.7.0", path = "crates/meowody-lyrics" }
-meowody-app = { version = "2.7.0", path = "crates/meowody-app" }
+meowody-core = { version = "2.8.0", path = "crates/meowody-core" }
+meowody-win = { version = "2.8.0", path = "crates/meowody-win" }
+meowody-render = { version = "2.8.0", path = "crates/meowody-render" }
+meowody-media = { version = "2.8.0", path = "crates/meowody-media" }
+meowody-audio = { version = "2.8.0", path = "crates/meowody-audio" }
+meowody-lyrics = { version = "2.8.0", path = "crates/meowody-lyrics" }
+meowody-app = { version = "2.8.0", path = "crates/meowody-app" }
 
 # ---- M2 引入（渲染 + 呈现）----
 # wgpu 只开 dx12 后端：本产品只跑 Windows，关掉 vulkan/gles/metal/webgpu 可显著缩短
@@ -88,6 +88,8 @@ serde_json = { version = "1.0.154" }
 opencc-jieba-rs = { version = "0.9.0" }
 base64 = { version = "0.23.1" }
 percent-encoding = { version = "2.3.2" }
+# TTML（XML）歌词解析：lyrics-upgrade L1 起 `meowody-lyrics` 直接依赖（此前已在 Cargo.lock）。
+roxmltree = { version = "0.20.0" }
 # v0.4.x：QQ 音乐 QRC 解密（3DES + zlib）。3DES 用 RustCrypto 的 `des`
 # （MIT/Apache-2.0 双许可），zlib 用 `flate2`。**不要自己写 DES**
 # （算法参考 Lyricify-Lyrics-Helper，Apache-2.0）。
@@ -162,6 +164,12 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Registry",
     # M9：EmptyWorkingSet + K32GetProcessMemoryInfo（AC-NF1.3 工作集修剪）
     "Win32_System_ProcessStatus",
+    # 酷狗权威播放时钟（由用户明确授权放开进程只读内存限制）：VirtualQueryEx / MEM_PRIVATE / PAGE_GUARD。
+    "Win32_System_Memory",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_RemoteDesktop",
+    "Win32_Storage_Packaging",
+    "Win32_Storage_Packaging_Appx",
     # v0.4：UIA 图标占用探测（§3.9）。TreeScope_* / UIA_*ControlTypeId 在 Accessibility。
     "Win32_UI_Accessibility",
     # v1.4 批次 4：设置窗口滚动条（SetScrollInfo 在 Win32::UI::Controls）。
@@ -192,6 +200,8 @@ windows = { version = "0.62.2", features = [
     "Win32_System_IO",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    # 歌词升级 L1：传统代码页探测（MultiByteToWideChar）需要 Win32_Globalization（仅 meowody-lyrics 使用）。
+    "Win32_Globalization",
 ] }
 # v2.4.0 真透明：Compositor 的 Visual::SetSize 等需要 windows_numerics::Vector2
 # （windows 0.62 的 Foundation::Numerics 模块不重导出 Vector2，直接依赖同版本 0.3.1）。

@@ -1,0 +1,106 @@
+{
+  "case_id": "retrieval-provisional-upgrade",
+  "retrieval_steps": [
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "渐进升级",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 0, "playing": true, "expected": { "status": "start", "ticket": "t1" } },
+    {
+      "action": "provisional",
+      "ticket": "t1",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:01.00]先行歌词\n[00:04.00]第二行",
+        "duration_ms": null
+      },
+      "accepted": true
+    },
+    { "action": "poll", "now_ms": 10, "playing": true, "expected": { "status": "available", "end_ms": 9000 } },
+    {
+      "action": "complete",
+      "now_ms": 100,
+      "ticket": "t1",
+      "result": {
+        "status": "available",
+        "lyrics": "[1000,1000](1000,500,0)Word(1500,500,0)Up",
+        "duration_ms": null
+      },
+      "accepted": true
+    },
+    { "action": "poll", "now_ms": 110, "playing": true, "expected": { "status": "available", "end_ms": 2000 } },
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "第二首",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 200, "playing": true, "expected": { "status": "start", "ticket": "t2" } },
+    {
+      "action": "provisional",
+      "ticket": "t2",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:01.00]临时结果",
+        "duration_ms": null
+      },
+      "accepted": true
+    },
+    { "action": "poll", "now_ms": 250, "playing": true, "expected": { "status": "available", "end_ms": 6000 } },
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "切走后",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    {
+      "action": "complete",
+      "now_ms": 300,
+      "ticket": "t2",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:02.00]迟到结果",
+        "duration_ms": null
+      },
+      "accepted": false
+    },
+    {
+      "action": "provisional",
+      "ticket": "t2",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:02.00]迟到临时",
+        "duration_ms": null
+      },
+      "accepted": false
+    },
+    { "action": "poll", "now_ms": 400, "playing": true, "expected": { "status": "start", "ticket": "t3" } },
+    { "action": "complete", "now_ms": 500, "ticket": "t3", "result": { "status": "confirmed_no_lyrics" }, "accepted": true },
+    { "action": "poll", "now_ms": 600, "playing": true, "expected": { "status": "confirmed_no_lyrics" } },
+    {
+      "action": "provisional",
+      "ticket": "t1",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:01.00]过期临时",
+        "duration_ms": null
+      },
+      "accepted": false
+    },
+    { "action": "complete", "now_ms": 700, "ticket": "t3", "result": { "status": "temporary_failure" }, "accepted": false }
+  ]
+}

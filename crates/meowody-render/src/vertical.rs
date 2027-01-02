@@ -19,6 +19,11 @@
 
 use meowody_core::Rect;
 
+use crate::color::Rgba8;
+use crate::lyric_view::{self, LyricColorInput, LyricColors};
+
+pub use crate::lyric_view::{CompactLevel, CompactRowMetrics};
+
 /// 一个混排段。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
@@ -373,6 +378,42 @@ pub fn edge_fade_alpha_for_rect(rect: Rect, slot: Rect, band: f32) -> f32 {
     edge_fade_alpha(rect.y as f32, slot.bottom() as f32, band)
 }
 
+// ---- L5：竖排路径的自动对比度 / 矮槽压缩辅助 ----
+
+/// 自动对比度解析在**竖排路径**的应用点：与横排共用
+/// [`lyric_view::resolve_lyric_colors`]（WCAG AA 高亮色对槽背景 ≥ 4.5:1；
+/// 高对比模式三色都取 `foreground`）。返回的高亮 / 底色供
+/// [`vertical_colors_with_fade`] 乘上渐隐 alpha 后写进 `TextItem::lit_color` / `color`。
+pub fn resolve_vertical_colors(input: &LyricColorInput, auto_color: bool, high_contrast: bool) -> LyricColors {
+    lyric_view::resolve_lyric_colors(input, auto_color, None, None, high_contrast)
+}
+
+/// 竖排一格（或旋转段）的实际绘制色：把 [`LyricColors`] 的 `base` / `highlight`
+/// 各自乘上渐隐系数 `fade_alpha`（通常来自 [`edge_fade_alpha`]），返回
+/// `(未唱色, 已唱色)`，直接交给 `TextItem::new(..., rest, ...)` + `with_karaoke(_, lit)`。
+/// 非有限 `fade_alpha` 按 1.0（不误伤整行）。
+pub fn vertical_colors_with_fade(colors: LyricColors, fade_alpha: f32) -> (Rgba8, Rgba8) {
+    let f = if fade_alpha.is_finite() {
+        fade_alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let scale = |c: Rgba8| -> Rgba8 {
+        let a = (f32::from(c.a) * f).round().clamp(0.0, 255.0) as u8;
+        c.with_alpha(a)
+    };
+    (scale(colors.base), scale(colors.highlight))
+}
+
+/// 竖排双行（主行 + 次行）在矮槽里的三级压缩度量：直接复用
+/// [`lyric_view::compute_compact_row_metrics`]（`shaped_*_h` 传 0，取自然行高
+/// `ceil(size × 1.24)` 与 `1.10em` 下限）。调用方按返回的
+/// `primary_lh` / `secondary_lh` / `row1_y` / `row2_y` / `fits_two_rows` 决定
+/// 竖排格高与是否只画主行。
+pub fn compact_vertical_row_layout(slot: Rect, primary_size: f32, secondary_size: f32, gap: f32) -> CompactRowMetrics {
+    lyric_view::compute_compact_row_metrics(slot, primary_size, secondary_size, gap, 0.0, 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +694,67 @@ mod tests {
         let slot = Rect::from_xywh(5, 10, 18, 400);
         assert_eq!(clip_to_slot(slot, 20.0, 0.0), None);
         assert_eq!(clip_to_slot(slot, 20.0, -3.0), None);
+    }
+
+    // ---- L5：竖排自动对比度 / 矮槽压缩 ----
+
+    fn dark_skin() -> LyricColorInput {
+        LyricColorInput {
+            surface: Rgba8::rgb(0x1B, 0x1B, 0x1F),
+            foreground: Rgba8::WHITE,
+            accent: Rgba8::rgb(0x20, 0x20, 0x20),
+            muted: Rgba8::rgb(0xB0, 0xB0, 0xB0),
+            dark: true,
+        }
+    }
+
+    /// 竖排路径解析出的高亮色对槽背景必须 ≥ 4.5:1；高对比模式取 foreground。
+    #[test]
+    fn vertical_colors_meet_auto_contrast_threshold() {
+        let input = dark_skin();
+        let colors = resolve_vertical_colors(&input, true, false);
+        let ratio = lyric_view::contrast_ratio(colors.highlight, input.surface);
+        assert!(ratio >= 4.5, "竖排高亮色对比度 {ratio} < 4.5");
+        assert_eq!(colors.base, input.muted);
+
+        let hc = resolve_vertical_colors(&input, true, true);
+        assert_eq!(hc.highlight, input.foreground);
+        assert_eq!(hc.base, input.foreground);
+    }
+
+    /// 渐隐 alpha 必须同时乘到未唱 / 已唱两色上，且不动 RGB；非有限值按 1.0。
+    #[test]
+    fn vertical_colors_with_fade_scales_alpha_only() {
+        let colors = LyricColors {
+            highlight: Rgba8::rgba(200, 100, 50, 255),
+            base: Rgba8::rgba(10, 20, 30, 160),
+            glow: Rgba8::WHITE,
+        };
+        let (base, highlight) = vertical_colors_with_fade(colors, 0.5);
+        assert_eq!(base, Rgba8::rgba(10, 20, 30, 80));
+        assert_eq!(highlight, Rgba8::rgba(200, 100, 50, 128));
+        // 0 归零 alpha、1 原样、越界夹取
+        assert_eq!(vertical_colors_with_fade(colors, 0.0).1.a, 0);
+        assert_eq!(vertical_colors_with_fade(colors, 1.0).1.a, 255);
+        assert_eq!(vertical_colors_with_fade(colors, 5.0).1.a, 255);
+        // 非有限值按 1.0（不把整行乘没）
+        assert_eq!(vertical_colors_with_fade(colors, f32::NAN).0, colors.base);
+        assert_eq!(vertical_colors_with_fade(colors, f32::INFINITY).1.a, 255);
+    }
+
+    /// 竖排矮槽压缩档位与横排共用同一算法：48 高 ⇒ 原样双行；42 高 ⇒ 压行高；30 高 ⇒ 只留主行。
+    #[test]
+    fn compact_vertical_row_layout_picks_three_levels() {
+        let full = compact_vertical_row_layout(Rect::from_xywh(0, 0, 48, 48), 20.0, 14.0, 2.0);
+        assert_eq!(full.level, CompactLevel::Full);
+        assert!(full.fits_two_rows);
+
+        let compressed = compact_vertical_row_layout(Rect::from_xywh(0, 0, 48, 42), 20.0, 14.0, 2.0);
+        assert_eq!(compressed.level, CompactLevel::Compressed);
+        assert!(compressed.fits_two_rows);
+
+        let single = compact_vertical_row_layout(Rect::from_xywh(0, 0, 48, 30), 20.0, 14.0, 2.0);
+        assert_eq!(single.level, CompactLevel::SingleRow);
+        assert!(!single.fits_two_rows);
     }
 }

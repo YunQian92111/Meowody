@@ -26,7 +26,15 @@
 //!
 //! 也**不依赖** `meowody-render`：本层只吐纯文本，排版与上屏在渲染层。
 
+/// AF-Desktop `af-lyrics`（commit `4551aff`）的纯逻辑移植：统一时间轴文档模型、编码/容器、
+/// SRT/ASS/TTML/Lyricify 解析、内容分类、相似度/在线元数据、仲裁、调度、本地库与在线源纯解析。
+/// 只做移植，不含网络/UI；文件头保留 SPDX 与来源标注（GPL-3.0-only）。
+pub mod af_lyrics;
 pub mod convert;
+/// 歌词升级 L6：取词诊断契约（Snapshot/State/SourceTestResult）与本地中文诊断文本渲染。
+pub mod diagnostics;
+/// 统一歌词文档引擎：AF 纯逻辑库 → Meowody `Lyrics` 模型的桥接（格式/编码/容器/内容分类）。
+pub mod document;
 /// 加密 / 特殊编码歌词载荷的统一识别与解码（批次 6：QRC / KRC）。
 pub mod encrypted;
 /// QQ 音乐 KRC 解密与逐字解析（批次 6）。
@@ -36,15 +44,25 @@ pub mod line_filter;
 pub mod lrc;
 pub mod r#match;
 pub mod multilingual;
+/// 在线歌词源（QQ / 酷狗 / 汽水）匿名端点实现（歌词升级 L2）。
+pub(crate) mod online;
+/// 歌词升级 L2/L3：多源取词协调器（提前收口/逐字优先/本地兜底/渐进发布回调）。
+pub(crate) mod pipeline;
 /// QQ 音乐 QRC 解密与逐字解析。
 ///
 /// 批次 6 已接入 `sources.rs`；因拿不到真实 QRC 载荷，用合成密文往返验证
 /// （见模块文档的「验证边界」）。
 pub mod qrc;
+/// 歌词升级 L6：检索状态机（`af_lyrics::retrieval::Retrieval`）的 JSON fixture 确定性回放。
+pub mod retrieval_replay;
 pub mod sources;
 pub mod worker;
 
+pub use af_lyrics::retrieval::retry_delay_ms;
 pub use convert::{ChineseConversion, ChineseConverter};
+pub use document::{
+    ParsedLyrics, parse_bytes as parse_lyrics_bytes, parse_local_bytes, parse_text as parse_lyrics_text,
+};
 pub use encrypted::{DecodedSpecialLyrics, SpecialPayloadError, SpecialPayloadKind, decode_special_payload};
 pub use line_filter::{
     LineDecision, LineDecisionKind, LineFilterOptions, LineFilterReport, apply_line_filters, is_credit_line,
@@ -118,6 +136,15 @@ pub struct LyricsBundle {
     pub no_lyrics_confirmed: bool,
     /// 逐行判定（包含被过滤的行，供诊断页显示「被过滤 / 被保留」）。
     pub line_decisions: Vec<LineDecision>,
+    /// 内容五态分类（正文 / 仅署名 / 纯音乐 / 确认无歌词 / 缺失）。
+    pub content: crate::af_lyrics::Content,
+    /// 是否含逐字时间轴（逐字源才有）。
+    pub has_word_timing: bool,
+    /// 主歌词格式（诊断用）。
+    pub format: Option<crate::af_lyrics::Format>,
+    /// 是否是渐进发布的临时结果（歌词升级 L3）：临时结果不写入无歌词缓存、
+    /// 不结算重试失败计数，等最终包到达再原地升级。
+    pub provisional: bool,
 }
 
 /// 一次检索所对应的曲目身份（用于把**异步结果**与**当前曲目**对上）。
@@ -197,6 +224,40 @@ impl LyricsBundle {
             translation: pick(&self.translations),
             romanization: pick(&self.romanizations),
         }
+    }
+
+    /// 歌词升级 L4：第二行（伴随文本）候选列表。
+    ///
+    /// - `keep_translation_with_romanization = true`（配置 `[lyrics.bilingual]`）时，伴随译文与
+    ///   伴随音译作为**相互独立**的行同时保留：先按 `order` 取首选来源（语言自适应），再把另一个
+    ///   存在的译/音来源追加为次候选（不丢弃、不合并成一行文本）。
+    /// - `false` 时退回旧行为：只返回按 `order` 选中的那一个来源。
+    ///
+    /// 任务栏只有「当前行 + 第二行」两个槽位，渲染层消费首选候选；独立行集合保留给布局允许时的
+    /// 扩展，以及诊断页展示「译文=有 / 音译=有」。空串/纯空白不算存在。
+    pub fn secondary_candidates(
+        &self,
+        at: std::time::Duration,
+        order: &SecondaryOrder,
+        keep_translation_with_romanization: bool,
+    ) -> Vec<(SecondarySource, String)> {
+        let variants = self.variants_at(at);
+        let mut out: Vec<(SecondarySource, String)> = Vec::new();
+        if let Some((src, text)) = select_secondary(&variants, order) {
+            out.push((src, text.to_owned()));
+        }
+        if keep_translation_with_romanization {
+            // 译文与音译并存：把首选之外的另一个伴随来源补成独立候选行。
+            for src in [SecondarySource::Translation, SecondarySource::Romanization] {
+                if out.iter().any(|(existing, _)| *existing == src) {
+                    continue;
+                }
+                if let Some(text) = variants.get(src) {
+                    out.push((src, text.to_owned()));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -279,6 +340,38 @@ mod tests {
         assert!(v.translation.is_none(), "缺失的翻译必须是 None，不能 panic");
     }
 
+    #[test]
+    fn secondary_candidates_keep_translation_and_romanization_as_independent_lines() {
+        let b = LyricsBundle {
+            lyrics: lrc::parse("[00:01.00]君のことが好き\n[00:03.00]next\n"),
+            translations: vec![Some("我喜欢你".into()), None],
+            romanizations: vec![Some("kimi no koto ga suki".into()), None],
+            ..Default::default()
+        };
+        let at = Duration::from_millis(1500);
+        let order = SecondaryOrder::for_text("君のことが好き");
+        // 并存开启：首选译文，音译仍作为独立候选保留。
+        let both = b.secondary_candidates(at, &order, true);
+        assert_eq!(both[0].0, SecondarySource::Translation);
+        assert_eq!(both[0].1, "我喜欢你");
+        assert!(
+            both.iter()
+                .any(|(src, text)| *src == SecondarySource::Romanization && text == "kimi no koto ga suki")
+        );
+        // 并存关闭：旧行为只选一个来源。
+        let single = b.secondary_candidates(at, &order, false);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, SecondarySource::Translation);
+        // 只有音译时不会凭空造出译文。
+        let only_roma = LyricsBundle {
+            lyrics: lrc::parse("[00:01.00]君のことが好き\n"),
+            romanizations: vec![Some("kimi no koto ga suki".into())],
+            ..Default::default()
+        };
+        let out = only_roma.secondary_candidates(at, &order, true);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, SecondarySource::Romanization);
+    }
     // ---- 曲目身份判定（「歌词是上一首的」根因）----
 
     fn id(sid: Option<&str>, title: &str, artist: &str) -> TrackIdentity {

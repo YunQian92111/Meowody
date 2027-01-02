@@ -1,0 +1,87 @@
+{
+  "case_id": "retrieval-pause-resume-cache",
+  "retrieval_steps": [
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "缓存命中",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 0, "playing": false, "expected": { "status": "start", "ticket": "t1" } },
+    { "action": "poll", "now_ms": 100, "playing": false, "expected": { "status": "pending" } },
+    { "action": "complete", "now_ms": 200, "ticket": "t1", "result": { "status": "confirmed_no_lyrics" }, "accepted": true },
+    { "action": "poll", "now_ms": 300, "playing": false, "expected": { "status": "confirmed_no_lyrics" } },
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "暂停恢复",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 400, "playing": true, "expected": { "status": "start", "ticket": "t2" } },
+    { "action": "complete", "now_ms": 500, "ticket": "t2", "result": { "status": "temporary_failure" }, "accepted": true },
+    { "action": "poll", "now_ms": 600, "playing": false, "expected": { "status": "paused" } },
+    { "action": "poll", "now_ms": 600, "playing": true, "expected": { "status": "cooling_down", "remaining_ms": 1900 } },
+    { "action": "poll", "now_ms": 2500, "playing": false, "expected": { "status": "paused" } },
+    { "action": "poll", "now_ms": 2500, "playing": true, "expected": { "status": "start", "ticket": "t3" } },
+    {
+      "action": "complete",
+      "now_ms": 2600,
+      "ticket": "t3",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:02.00]第一行\n[00:04.00]第二行\n[00:06.00]第三行",
+        "duration_ms": null
+      },
+      "accepted": true
+    },
+    { "action": "poll", "now_ms": 2700, "playing": true, "expected": { "status": "available", "end_ms": 11000 } },
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "缓存命中",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 2800, "playing": false, "expected": { "status": "confirmed_no_lyrics" } },
+    { "action": "clear_cache" },
+    {
+      "action": "select",
+      "track": {
+        "session": "s1",
+        "source": "cloudmusic.exe",
+        "title": "暂停恢复",
+        "artist": "测试",
+        "album": "专辑"
+      }
+    },
+    { "action": "poll", "now_ms": 2900, "playing": false, "expected": { "status": "start", "ticket": "t4" } },
+    { "action": "poll", "now_ms": 3000, "playing": false, "expected": { "status": "pending" } },
+    {
+      "action": "complete",
+      "now_ms": 3100,
+      "ticket": "t4",
+      "result": {
+        "status": "available",
+        "lyrics": "[00:01.00]重建缓存",
+        "duration_ms": null
+      },
+      "accepted": true
+    },
+    { "action": "poll", "now_ms": 3200, "playing": false, "expected": { "status": "available", "end_ms": 6000 } },
+    { "action": "clear_cache" },
+    { "action": "poll", "now_ms": 3300, "playing": true, "expected": { "status": "start", "ticket": "t5" } },
+    { "action": "complete", "now_ms": 3400, "ticket": "t5", "result": { "status": "confirmed_no_lyrics" }, "accepted": true },
+    { "action": "poll", "now_ms": 3500, "playing": true, "expected": { "status": "confirmed_no_lyrics" } }
+  ]
+}

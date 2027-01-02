@@ -19,10 +19,20 @@ fn main() {
     let mut worker = LyricsWorker::spawn(ChineseConversion::Simplified).expect("spawn worker");
     let handle = worker.handle().expect("handle");
 
+    let sources: Vec<String> = std::env::var("MEOWODY_PROBE_SOURCES")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let aumid = std::env::var("MEOWODY_PROBE_AUMID").unwrap_or_else(|_| "cloudmusic.exe".to_string());
     handle.request(LyricsRequest {
         title: title.clone(),
         artist: artist.clone(),
-        aumid: "cloudmusic.exe".to_string(),
+        aumid,
         duration_ms: 0,
         enabled: true,
         offline: false,
@@ -30,6 +40,8 @@ fn main() {
         filter_credits: true,
         filter_placeholders: true,
         netease_song_id: song_id.clone(),
+        sources_enabled: sources,
+        ..Default::default()
     });
 
     let start = Instant::now();
@@ -57,6 +69,10 @@ fn main() {
                 b.matched_title,
                 b.score,
                 b.identity.netease_song_id
+            );
+            println!(
+                "content={:?} format={:?} has_word_timing={} provisional={}",
+                b.content, b.format, b.has_word_timing, b.provisional
             );
             for line in b.lyrics.lines.iter().take(5) {
                 println!("  [{:?}] {}", line.start, line.text);

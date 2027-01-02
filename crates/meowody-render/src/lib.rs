@@ -25,6 +25,7 @@ mod color;
 mod fonts;
 mod frame;
 mod gpu;
+pub mod lyric_view;
 mod scene;
 mod text;
 mod theme;
@@ -34,10 +35,14 @@ pub use color::Rgba8;
 pub use fonts::FontPreload;
 pub use frame::{Frame, FrameStats};
 pub use gpu::{GpuContext, GpuError, ReadbackStats};
+pub use lyric_view::{LrcLineTiming, LyricColorInput, LyricColors, LyricEffectConfig, LyricWordInput, LyricWordSpan};
 pub use scene::{BarEnd, BarState, GpuVertex, Scene};
 pub use text::{FONT_FAMILY, Overflow, TextAlign, TextItem, TextLayer};
 pub use theme::Theme;
-pub use vertical::{PUNCT_DY_RATIO, Segment, VERT_FORMS, is_upright, split_segments, vert_form};
+pub use vertical::{
+    CompactRowMetrics, PUNCT_DY_RATIO, Segment, VERT_FORMS, is_upright, resolve_vertical_colors, split_segments,
+    vert_form, vertical_colors_with_fade,
+};
 
 /// 渲染层自检值：必须是 `meowody-core` 的唯一定义（`SHORT_EDGE_EPX`）。
 pub fn render_layer_ready() -> i32 {

@@ -334,6 +334,11 @@ mod tests {
                 },
                 cache_no_lyrics: false,
                 hover_time: true,
+                sources: meowody_core::LyricsSourcesConfig::default(),
+                local: meowody_core::LyricsLocalConfig::default(),
+                bilingual: meowody_core::LyricsBilingualConfig::default(),
+                retry_budget: 0,
+                pipeline_v2: true,
             },
             diagnostics: meowody_core::DiagnosticsConfig {
                 enabled: false,

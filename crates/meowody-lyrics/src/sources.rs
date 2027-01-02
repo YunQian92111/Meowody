@@ -36,6 +36,10 @@ pub enum LyricSource {
     Netease,
     /// QQ 音乐。
     Qq,
+    /// 酷狗音乐（歌词升级 L2；默认关闭，可在设置手动开启）。
+    Kugou,
+    /// 汽水音乐（歌词升级 L2；默认关闭，可在设置手动开启）。
+    Soda,
 }
 
 impl LyricSource {
@@ -53,6 +57,14 @@ impl LyricSource {
         if a.contains("qqmusic") || a.contains("qq_music") || a.contains("tencent.qqmusic") {
             return Some(Self::Qq);
         }
+        // 酷狗音乐：kugou / kgmusic
+        if a.contains("kugou") || a.contains("kgmusic") {
+            return Some(Self::Kugou);
+        }
+        // 汽水音乐：sodamusic / qishui
+        if a.contains("sodamusic") || a.contains("qishui") || a.contains("soda.music") {
+            return Some(Self::Soda);
+        }
         None
     }
 
@@ -61,7 +73,38 @@ impl LyricSource {
         match self {
             Self::Netease => "网易云音乐",
             Self::Qq => "QQ 音乐",
+            Self::Kugou => "酷狗音乐",
+            Self::Soda => "汽水音乐",
         }
+    }
+
+    /// 配置里的稳定来源 ID（与 `meowody_core::config::LYRICS_SOURCE_*` 一致）。
+    pub fn config_id(self) -> &'static str {
+        match self {
+            Self::Netease => "netease",
+            Self::Qq => "qq",
+            Self::Kugou => "kugou",
+            Self::Soda => "soda",
+        }
+    }
+
+    /// 从配置 ID 解析来源。
+    pub fn from_config_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "netease" | "163" | "cloudmusic" => Some(Self::Netease),
+            "qq" | "qqmusic" => Some(Self::Qq),
+            "kugou" | "kg" => Some(Self::Kugou),
+            "soda" | "sodamusic" | "qishui" => Some(Self::Soda),
+            _ => None,
+        }
+    }
+
+    /// 全部注册的在线来源（固定顺序；默认只启用其中网易云 + QQ）。
+    pub const ALL: [LyricSource; 4] = [Self::Netease, Self::Qq, Self::Kugou, Self::Soda];
+
+    /// 是否属于「默认开启」的来源集合（网易云 + QQ）。
+    pub fn default_enabled(self) -> bool {
+        matches!(self, Self::Netease | Self::Qq)
     }
 
     /// 这个 AUMID 对应的应用**该不该去查歌词**（v0.4 §3.8.6，用户要求）。
@@ -104,7 +147,11 @@ impl LyricSource {
             || a.contains("apple.music")
             || a.contains("itunes")
             || a.contains("kugou")
+            || a.contains("kgmusic")
             || a.contains("kuwo")
+            || a.contains("sodamusic")
+            || a.contains("qishui")
+            || a.contains("soda.music")
         {
             return AppKind::Music;
         }
@@ -136,7 +183,7 @@ pub fn source_for_aumid(aumid: &str) -> Option<LyricSource> {
 }
 
 /// 检索请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LyricsQuery {
     /// 标题。
     pub title: String,
@@ -155,6 +202,14 @@ pub struct LyricsQuery {
     /// 拿它直接请求歌词接口可以完全跳过匹配（`code=200` 直接返 LRC）。
     /// 因此只要能从日志里拿到它，就用它。
     pub netease_song_id: Option<String>,
+    /// 专辑名（在线候选打分 0.1 权重；空 = 未知）。
+    pub album: String,
+    /// 曲目总时长（毫秒；`None` 或 0 = 未知）。
+    pub duration_ms: Option<u64>,
+    /// 播放来源 AUMID（用于播放源亲和与酷狗/汽水候选提升）。
+    pub playback_source: String,
+    /// 通用来源强主键（非网易云来源的曲目 ID，保留扩展）。
+    pub source_track_id: Option<String>,
 }
 
 /// 检索结果。
@@ -177,6 +232,14 @@ pub struct FetchResult {
     pub score: f32,
     /// 逐行过滤判定（诊断页显示「被过滤 / 被保留」）。
     pub line_decisions: Vec<LineDecision>,
+    /// 内容五态分类（歌词升级 L1/L4）。
+    pub content: crate::af_lyrics::Content,
+    /// 是否含逐字时间轴。
+    pub has_word_timing: bool,
+    /// 主歌词格式（诊断用）。
+    pub format: Option<crate::af_lyrics::Format>,
+    /// 命中的来源（多源仲裁后由上层填写）。
+    pub source: Option<LyricSource>,
 }
 
 /// 检索错误。
@@ -294,8 +357,20 @@ pub fn fetch_lyrics_with_options(
         match source {
             LyricSource::Netease => fetch_netease(&q, &options).await,
             LyricSource::Qq => fetch_qq(&q, &options).await,
+            // 酷狗 / 汽水只走歌词升级 v2 多源管线（`crate::online`），旧单源入口不支持。
+            LyricSource::Kugou | LyricSource::Soda => Err(SourceError::Disabled),
         }
     })
+}
+
+/// 歌词升级 v2 管线使用的网易云三级端点链入口（保留「确认无歌词」定性）。
+///
+/// 与旧单源路径共用同一实现，只是把可见性放到 crate 内供 [`crate::pipeline`] 调用。
+pub(crate) async fn fetch_netease_pipeline(
+    query: &LyricsQuery,
+    options: &LineFilterOptions,
+) -> Result<FetchResult, SourceError> {
+    fetch_netease(query, options).await
 }
 
 // ---------------------------------------------------------------------------
@@ -325,8 +400,9 @@ struct NeArtist {
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct NeLyricResp {
+    #[serde(default)]
     code: i64,
     lrc: Option<NeLyricField>,
     tlyric: Option<NeLyricField>,
@@ -334,6 +410,15 @@ struct NeLyricResp {
     /// 不带的话这个字段要么缺席、要么是空串 —— 见 [`NETEASE_LYRIC_V1`]。
     #[serde(default)]
     yrc: Option<NeLyricField>,
+    /// 伴随音译（行级 LRC）。`rv=-1` 时返回（如日文歌 `Lemon`）。
+    #[serde(default)]
+    romalrc: Option<NeLyricField>,
+    /// 伴随译文（逐字级 YRC 时间轴），优先于 `tlyric`。
+    #[serde(default)]
+    ytlrc: Option<NeLyricField>,
+    /// 伴随音译（逐字级 YRC 时间轴），优先于 `romalrc`。
+    #[serde(default)]
+    yromalrc: Option<NeLyricField>,
 }
 
 #[derive(Deserialize)]
@@ -558,7 +643,9 @@ async fn fetch_lyric_raw(c: &reqwest::Client, template: &str, id: &str) -> Resul
 /// 也就是说 v1 给的是「纯歌词」，正好是我们要显示的东西；老端点额外塞进来
 /// 20 行制作人员名单，还在一部分歌上直接返回空。
 /// 所以**先问 v1，空了再退老端点**——顺序不能反，反了就会在那些歌上误判「没歌词」。
-const NETEASE_LYRIC_V1: &str = "https://music.163.com/api/song/lyric/v1?id={id}&lv=-1&kv=-1&tv=-1&yv=-1";
+/// 歌词升级增强：追加 `rv=-1` 打开 `romalrc` 音译，沿用 `yv=-1` 打开 `yrc`，
+/// 与 AF-Desktop commit `4551aff` 的 `apps/af-runtime/src/lyrics/netease.rs` 对齐。
+const NETEASE_LYRIC_V1: &str = "https://music.163.com/api/song/lyric/v1?id={id}&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1";
 
 /// `yv=-1` 是 YRC 的开关，不是可选项。
 ///
@@ -572,7 +659,8 @@ const NETEASE_LYRIC_V1: &str = "https://music.163.com/api/song/lyric/v1?id={id}&
 ///
 /// 实测（2026-12）`yv=1` 返回的 `yrc` 是空串，`yv=-1` 才有内容。
 /// 与 `lv`/`kv`/`tv` 那边的语义不一致，所以单独记在这里。
-const NETEASE_LYRIC_LEGACY: &str = "https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1";
+/// 老端点同样带 `rv=-1`，以便取回 `romalrc`。
+const NETEASE_LYRIC_LEGACY: &str = "https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1&rv=-1";
 
 /// 第三个端点：`/api/song/media`（唯一带 `nolyric` / `uncollected` 表态信息的那个，
 /// 结构体见 [`NeMediaResp`]）。
@@ -696,6 +784,7 @@ async fn fetch_netease_chain(
                     netease_song_id: None,
                     score,
                     line_decisions,
+                    ..Default::default()
                 });
             } else if m.says_no_lyrics() {
                 // 源站明说没有 ⇒ 可以定性，不必再试。
@@ -758,7 +847,15 @@ fn result_from_lyric_resp_with(
         return None;
     }
     let main = resp.lrc.as_ref().map(|l| l.lyric.as_str()).unwrap_or_default();
-    let trans_raw = resp.tlyric.as_ref().map(|l| l.lyric.as_str()).unwrap_or_default();
+    // 伴随译文/音译优先取逐字级 `ytlrc`/`yromalrc`（AF `af_lyrics::netease::resolve` 口径），
+    // 缺失时回落行级 `tlyric`/`romalrc`；逐字级时间轴与 LRC 主行头可能相差数百毫秒，
+    // 按 AF 的 500ms 伴随容差对齐，行级仍保持 1ms 精确对齐。
+    fn lyric_text(field: &Option<NeLyricField>) -> Option<&str> {
+        field
+            .as_ref()
+            .map(|l| l.lyric.as_str())
+            .filter(|s| !s.trim().is_empty())
+    }
     let (mut lyrics, report) = match parse_primary_lyrics(main, options) {
         Some(parsed) => parsed,
         None => {
@@ -816,8 +913,16 @@ fn result_from_lyric_resp_with(
         crate::lrc::merge_words(&mut lyrics, &yrc);
     }
 
-    let translations = align(&mut lyrics, trans_raw);
-    let romanizations = vec![None; lyrics.lines.len()];
+    let (trans_raw, trans_tol) = match lyric_text(&resp.ytlrc) {
+        Some(raw) => (raw, 500u64),
+        None => (lyric_text(&resp.tlyric).unwrap_or_default(), 1u64),
+    };
+    let (roma_raw, roma_tol) = match lyric_text(&resp.yromalrc) {
+        Some(raw) => (raw, 500u64),
+        None => (lyric_text(&resp.romalrc).unwrap_or_default(), 1u64),
+    };
+    let translations = align_with_tolerance(&mut lyrics, trans_raw, trans_tol);
+    let romanizations = align_with_tolerance(&mut lyrics, roma_raw, roma_tol);
     Some(FetchResult {
         lyrics,
         translations,
@@ -826,6 +931,7 @@ fn result_from_lyric_resp_with(
         netease_song_id: None,
         score,
         line_decisions: report.decisions,
+        ..Default::default()
     })
 }
 
@@ -1157,6 +1263,7 @@ async fn fetch_qq(q: &LyricsQuery, options: &LineFilterOptions) -> Result<FetchR
         netease_song_id: None,
         score: score.total,
         line_decisions: report.decisions,
+        ..Default::default()
     })
 }
 
@@ -1265,6 +1372,14 @@ fn decode_base64_lrc(s: &str) -> String {
 /// 对齐用时间戳（容差 1 ms），与测试里的 `lrc::merge_by_time` 同口径但**不修改主文本**——
 /// 因为 §2.4 L1 要求译文可以**独立作为第二行来源**，与「下一句」互斥选择。
 fn align(base: &mut Lyrics, other_raw: &str) -> Vec<Option<String>> {
+    align_with_tolerance(base, other_raw, 1)
+}
+
+/// 同 [`align`]，但允许指定时间戳对齐容差（毫秒）。
+///
+/// 伴随译文/音译使用 [`crate::af_lyrics`] 的 500ms 外部伴随容差，避免 YRC 行头与
+/// LRC 行头不同源时整首译文/音译错位；行级伴随仍用 1ms 精确匹配。
+fn align_with_tolerance(base: &mut Lyrics, other_raw: &str, tolerance_ms: u64) -> Vec<Option<String>> {
     if other_raw.trim().is_empty() {
         return vec![None; base.lines.len()];
     }
@@ -1279,7 +1394,9 @@ fn align(base: &mut Lyrics, other_raw: &str) -> Vec<Option<String>> {
             other
                 .lines
                 .iter()
-                .find(|o| !o.is_blank() && o.start.as_millis().abs_diff(l.start.as_millis()) <= 1)
+                .find(|o| {
+                    !o.is_blank() && o.start.as_millis().abs_diff(l.start.as_millis()) <= u128::from(tolerance_ms)
+                })
                 .map(|o| o.text.clone())
                 .filter(|t| !t.trim().is_empty())
         })
@@ -1440,6 +1557,7 @@ mod tests {
             lrc: lrc.map(|s| NeLyricField { lyric: s.to_string() }),
             tlyric: None,
             yrc: None,
+            ..Default::default()
         }
     }
 
@@ -1450,6 +1568,7 @@ mod tests {
             lrc: Some(NeLyricField { lyric: lrc.to_string() }),
             tlyric: None,
             yrc: Some(NeLyricField { lyric: yrc.to_string() }),
+            ..Default::default()
         }
     }
 
@@ -1557,12 +1676,13 @@ mod tests {
     /// 注意 `yv` 的值是 `-1` 而不是 `1`（实测 `yv=1` 返回空串），
     /// 与 `lv`/`kv`/`tv` 的语义不一致，所以单独钉。
     #[test]
-    fn v1_endpoint_requests_yrc() {
+    fn v1_endpoint_requests_yrc_and_roma_companions() {
         assert!(
             NETEASE_LYRIC_V1.contains("yv=-1"),
             "v1 端点必须带 yv=-1，否则拿不到 YRC"
         );
         assert!(NETEASE_LYRIC_V1.contains("lv=-1"), "不能因为加 yv 把原有的 lv 参数挤掉");
+        assert!(NETEASE_LYRIC_V1.contains("rv=-1"), "rv=-1 打开 romalrc 音译");
     }
 
     /// 有 YRC 时逐字要真的挂到歌词行上。
@@ -2191,5 +2311,52 @@ mod tests {
             "Song (Instrumental)",
             &parse("[00:00.00]纯音乐，请欣赏\n")
         ));
+    }
+
+    #[test]
+    fn word_level_companions_and_roma_are_aligned_with_tolerance() {
+        let resp = NeLyricResp {
+            code: 200,
+            lrc: Some(NeLyricField {
+                lyric: "[00:01.00]君のことが好き\n[00:05.00]ありがとう\n".into(),
+            }),
+            tlyric: Some(NeLyricField {
+                lyric: "[00:01.00]旧译文\n[00:05.00]旧译文2\n".into(),
+            }),
+            romalrc: Some(NeLyricField {
+                lyric: "[00:01.00]行级罗马音\n[00:05.00]行级罗马音2\n".into(),
+            }),
+            ytlrc: Some(NeLyricField {
+                lyric: "[00:00.80]逐字译文\n[00:04.80]逐字译文2\n".into(),
+            }),
+            yromalrc: Some(NeLyricField {
+                lyric: "[00:00.80]逐字罗马音\n[00:04.80]逐字罗马音2\n".into(),
+            }),
+            yrc: None,
+        };
+        let got = result_from_lyric_resp(&resp, "t", 1.0).unwrap();
+        assert_eq!(
+            got.translations[0].as_deref(),
+            Some("逐字译文"),
+            "ytlrc 优先且 500ms 容差对齐"
+        );
+        assert_eq!(
+            got.romanizations[0].as_deref(),
+            Some("逐字罗马音"),
+            "yromalrc 优先且 500ms 容差对齐"
+        );
+
+        let fallback = NeLyricResp {
+            ytlrc: None,
+            yromalrc: None,
+            ..resp
+        };
+        let got = result_from_lyric_resp(&fallback, "t", 1.0).unwrap();
+        assert_eq!(got.translations[0].as_deref(), Some("旧译文"), "ytlrc 缺失回落 tlyric");
+        assert_eq!(
+            got.romanizations[0].as_deref(),
+            Some("行级罗马音"),
+            "yromalrc 缺失回落 romalrc"
+        );
     }
 }

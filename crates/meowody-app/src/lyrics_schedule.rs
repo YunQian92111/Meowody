@@ -26,11 +26,8 @@ use std::time::{Duration, Instant};
 use meowody_lyrics::LyricsBundle;
 use meowody_media::debounce::{Debouncer, Observation};
 
-/// 同一首歌连续失败多少次之后降频（用户裁决：不设固定间隔 + 失败降频兜底）。
-pub const LYRICS_RETRY_BACKOFF_AFTER: u32 = 3;
-
-/// 连续失败到阈值后的重试间隔：5 秒。
-pub const LYRICS_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// 同一首歌最多尝试次数（歌词升级 L3，对应 AF `retrieval.rs` 的 `MAX_ATTEMPTS = 10`）。
+pub const LYRICS_MAX_ATTEMPTS: u32 = 10;
 
 /// 在途请求的兜底超时：超过该时长仍没有结果，就计一次失败并允许重新提交。
 ///
@@ -40,11 +37,17 @@ pub const LYRICS_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 pub const LYRICS_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 当前连续失败次数下应当等待多久再重试。
-pub const fn retry_wait(fail_streak: u32) -> Duration {
-    if fail_streak >= LYRICS_RETRY_BACKOFF_AFTER {
-        LYRICS_RETRY_BACKOFF
-    } else {
+///
+/// 歌词升级 L3：由「3 次内立刻重试、之后固定 5 秒」改为 AF `retrieval.rs` 的指数退避
+/// `retry_delay_ms`：第一次失败 2 秒，之后 4 / 8 / 16 秒，第 5 次起 30 秒封顶；
+/// 连续失败达到 [`LYRICS_MAX_ATTEMPTS`] 次后不再重试（`decide` 返回 `Idle`）。
+pub fn retry_wait(fail_streak: u32) -> Duration {
+    if fail_streak == 0 {
         Duration::ZERO
+    } else {
+        Duration::from_millis(meowody_lyrics::retry_delay_ms(
+            fail_streak.min(LYRICS_MAX_ATTEMPTS) as u8
+        ))
     }
 }
 
@@ -99,6 +102,8 @@ pub struct LyricsRequestGate {
     in_flight: Option<InFlight>,
     /// 当前曲目连续失败次数（成功 / 定性无歌词 / 换歌时清零）。
     fail_streak: u32,
+    /// 失败尝试上限（歌词升级 L3：来自配置 `[lyrics].retry_budget`；0 = 默认 10）。
+    max_attempts: u32,
 }
 
 impl LyricsRequestGate {
@@ -119,6 +124,15 @@ impl LyricsRequestGate {
         self.fail_streak
     }
 
+    /// 设置失败尝试上限（0 = 默认 [`LYRICS_MAX_ATTEMPTS`]；>10 夹到 10）。
+    pub fn set_retry_budget(&mut self, budget: u8) {
+        self.max_attempts = if budget == 0 {
+            LYRICS_MAX_ATTEMPTS
+        } else {
+            u32::from(budget).min(LYRICS_MAX_ATTEMPTS)
+        };
+    }
+
     /// 收到一份属于当前曲目的歌词结果后：清除在途标记并更新连续失败计数。
     ///
     /// 调用方只在收到属于当前 key 的新结果时调用（每个请求的结果只调用一次；迟到的
@@ -126,6 +140,10 @@ impl LyricsRequestGate {
     /// `wants_retry()` 为真说明这一轮仍然没有可显示歌词（且不是定性无歌词），继续
     /// 累加；成功拿到歌词或确认无歌词都算有结论，清零。
     pub fn record_result(&mut self, bundle: &LyricsBundle) {
+        // 渐进发布的临时结果（provisional）不结算本轮请求：不结束在途、不累计失败。
+        if bundle.provisional {
+            return;
+        }
         // 无论成功失败，这次请求都已有了结论，不再算在途。
         self.in_flight = None;
         if bundle.wants_retry() {
@@ -201,6 +219,15 @@ impl LyricsRequestGate {
         }
 
         // 同一首歌失败后的重试走原退避，不再经过时长去抖。
+        // 歌词升级 L3：达到尝试上限后彻底停止重试，不再形成任何请求风暴。
+        let max_attempts = if self.max_attempts == 0 {
+            LYRICS_MAX_ATTEMPTS
+        } else {
+            self.max_attempts
+        };
+        if self.fail_streak >= max_attempts {
+            return LyricsPollDecision::Idle;
+        }
         let wait = retry_wait(self.fail_streak);
         if self
             .last_request_at
@@ -253,6 +280,7 @@ mod tests {
                     end: Duration::from_secs(1),
                     text: "测试歌词".to_owned(),
                     words: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -405,8 +433,8 @@ mod tests {
         );
     }
 
-    /// 去抖只在“新 key 第一发”生效：同曲失败后等结果回来立即重试，满 3 次失败后
-    /// 每 5 秒一次；换歌清零并重新走新歌去抖。
+    /// 去抖只在“新 key 第一发”生效：同曲失败后按 2→4→8→16→30s 指数退避重试；
+    /// 换歌清零并重新走新歌去抖。
     #[test]
     fn settled_track_retries_use_backoff_without_debounce() {
         let base = Instant::now();
@@ -424,73 +452,93 @@ mod tests {
             LyricsPollDecision::SubmitNewTrack
         );
 
-        // 第 1 次失败结果到达 → streak=1、在途清除；不足 3 次，下一次轮询立即重试。
+        // 第 1 次失败 → streak=1，等 2 秒（从提交时刻 base+200 起算）。
         gate.record_result(&failure_bundle());
         assert_eq!(gate.fail_streak(), 1);
         assert!(gate.in_flight.is_none(), "结果到达必须清除在途标记");
         assert_eq!(
             gate.decide(&a, duration, at(base, 210), true),
-            LyricsPollDecision::SubmitRetry {
-                wait: Duration::ZERO,
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(2),
                 streak: 1
             },
-            "同曲重试不能再去等 200ms 去抖"
+            "失败后必须等 2 秒，不能立刻重试，也不能再去等 200ms 去抖"
         );
+        assert_eq!(
+            gate.decide(&a, duration, at(base, 2_199), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(2),
+                streak: 1
+            }
+        );
+        assert_eq!(
+            gate.decide(&a, duration, at(base, 2_200), true),
+            LyricsPollDecision::SubmitRetry {
+                wait: Duration::from_secs(2),
+                streak: 1
+            }
+        );
+        assert!(gate.in_flight.is_some(), "重试提交后重新进入在途");
         // 第二次请求在途期间，即使每 50ms 轮询也不能再提交。
-        for ms in [260, 310] {
+        for ms in [2_250, 2_300] {
             assert_eq!(
                 gate.decide(&a, duration, at(base, ms), true),
                 LyricsPollDecision::WaitForRetry {
-                    wait: Duration::ZERO,
+                    wait: Duration::from_secs(2),
                     streak: 1
                 },
                 "在途期间不能重复提交"
             );
         }
 
-        // 第 2 次失败 → streak=2，结果回来后仍可立即重试（第三次实际提交在 320ms）。
+        // 第 2 次失败 → streak=2，等 4 秒（从第二次提交时刻 2200ms 起算）。
         gate.record_result(&failure_bundle());
         assert_eq!(gate.fail_streak(), 2);
         assert!(gate.in_flight.is_none());
         assert_eq!(
-            gate.decide(&a, duration, at(base, 320), true),
-            LyricsPollDecision::SubmitRetry {
-                wait: Duration::ZERO,
+            gate.decide(&a, duration, at(base, 6_199), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(4),
                 streak: 2
             }
         );
+        assert_eq!(
+            gate.decide(&a, duration, at(base, 6_200), true),
+            LyricsPollDecision::SubmitRetry {
+                wait: Duration::from_secs(4),
+                streak: 2
+            },
+        );
+        assert!(gate.in_flight.is_some(), "重试提交后重新进入在途");
 
-        // 第 3 次失败 → streak=3，进入 5 秒退避（从第三次提交时刻 320ms 起算）。
+        // 第 3 次失败 → streak=3，等 8 秒（从第三次提交时刻 6200ms 起算）。
         gate.record_result(&failure_bundle());
         assert_eq!(gate.fail_streak(), 3);
         assert_eq!(
-            gate.decide(&a, duration, at(base, 330), true),
+            gate.decide(&a, duration, at(base, 6_300), true),
             LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
+                wait: Duration::from_secs(8),
                 streak: 3
-            },
-            "失败 3 次后必须等 5 秒"
+            }
         );
         assert_eq!(
-            gate.decide(&a, duration, at(base, 5_319), true),
+            gate.decide(&a, duration, at(base, 14_199), true),
             LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
+                wait: Duration::from_secs(8),
                 streak: 3
-            },
-            "距上次请求 4.999s 仍不能重试"
+            }
         );
         assert_eq!(
-            gate.decide(&a, duration, at(base, 5_320), true),
+            gate.decide(&a, duration, at(base, 14_200), true),
             LyricsPollDecision::SubmitRetry {
-                wait: Duration::from_secs(5),
+                wait: Duration::from_secs(8),
                 streak: 3
-            },
-            "距上次请求满 5s 才重试"
+            }
         );
         assert!(gate.in_flight.is_some(), "重试提交后重新进入在途");
 
         // 切歌 B：旧曲在途不影响新曲，但新曲仍必须重新去抖；换歌清零失败计数。
-        let b_start = at(base, 6_000);
+        let b_start = at(base, 15_000);
         let b_duration = Duration::from_millis(180_000);
         assert_eq!(
             gate.decide(&b, b_duration, b_start, false),
@@ -632,8 +680,8 @@ mod tests {
         );
     }
 
-    /// 超时兜底：在途满 8 秒仍无结果 → 计一次失败并允许重新提交一次，新提交重置计时；
-    /// 连续三次超时达到失败阈值 → 走 5 秒退避，之后每次超时仍按 5 秒档退避。
+    /// 超时兜底 + 歌词升级 L3 退避：在途满 8 秒仍无结果 → 计一次失败，按
+    /// 2→4→8→16→30 秒指数退避重试；连续 10 次失败后彻底停止（Idle），不再形成重试风暴。
     #[test]
     fn in_flight_timeout_resubmits_once_and_counts_failure() {
         let base = Instant::now();
@@ -661,92 +709,129 @@ mod tests {
         );
         assert_eq!(gate.fail_streak(), 0);
 
-        // 满 8s：超时计一次失败（streak=1），未到阈值 → 立即重提并重置计时。
+        // 满 8s：超时计一次失败（streak=1）→ 等 2 秒（从超时判定时刻起算）。
         assert_eq!(
             gate.decide(&a, duration, at(submitted, 8_000), true),
-            LyricsPollDecision::SubmitRetry {
-                wait: Duration::ZERO,
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(2),
                 streak: 1
             }
         );
         assert_eq!(gate.fail_streak(), 1);
-        // 新提交后 50ms：不能拿旧请求的计时再次触发超时。
+        assert!(gate.in_flight.is_none(), "超时且进入退避后不应继续留在在途状态");
         assert_eq!(
-            gate.decide(&a, duration, at(submitted, 8_050), true),
+            gate.decide(&a, duration, at(submitted, 9_999), true),
             LyricsPollDecision::WaitForRetry {
-                wait: Duration::ZERO,
+                wait: Duration::from_secs(2),
                 streak: 1
             }
         );
-
-        // 第二次超时：streak=2，仍立即重提（第三次实际提交）。
         assert_eq!(
-            gate.decide(&a, duration, at(submitted, 16_000), true),
+            gate.decide(&a, duration, at(submitted, 10_000), true),
             LyricsPollDecision::SubmitRetry {
-                wait: Duration::ZERO,
-                streak: 2
+                wait: Duration::from_secs(2),
+                streak: 1
             }
-        );
-        assert_eq!(gate.fail_streak(), 2);
-
-        // 第三次超时：streak=3 → 从超时判定时刻起走 5s 退避，不立即重提。
-        assert_eq!(
-            gate.decide(&a, duration, at(submitted, 24_000), true),
-            LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
-                streak: 3
-            }
-        );
-        assert_eq!(gate.fail_streak(), 3);
-        assert!(gate.in_flight.is_none(), "超时且进入退避后不应继续留在在途状态");
-        assert_eq!(
-            gate.decide(&a, duration, at(submitted, 28_999), true),
-            LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
-                streak: 3
-            },
-            "退避窗口内不得重提"
-        );
-        assert_eq!(
-            gate.decide(&a, duration, at(submitted, 29_000), true),
-            LyricsPollDecision::SubmitRetry {
-                wait: Duration::from_secs(5),
-                streak: 3
-            },
-            "超时判定满 5s 后重试"
         );
         assert!(gate.in_flight.is_some());
 
-        // 退避档下的重试再次超时：streak=4，仍从超时判定起等 5s。
+        // 第二次超时：streak=2 → 等 4 秒 → 满 4 秒重提。
         assert_eq!(
-            gate.decide(&a, duration, at(submitted, 36_999), true),
+            gate.decide(&a, duration, at(submitted, 18_000), true),
             LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
+                wait: Duration::from_secs(4),
+                streak: 2
+            }
+        );
+        assert_eq!(
+            gate.decide(&a, duration, at(submitted, 21_999), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(4),
+                streak: 2
+            }
+        );
+        assert_eq!(
+            gate.decide(&a, duration, at(submitted, 22_000), true),
+            LyricsPollDecision::SubmitRetry {
+                wait: Duration::from_secs(4),
+                streak: 2
+            }
+        );
+
+        // 第三次超时：streak=3 → 等 8 秒。
+        assert_eq!(
+            gate.decide(&a, duration, at(submitted, 30_000), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(8),
                 streak: 3
             }
         );
         assert_eq!(
-            gate.decide(&a, duration, at(submitted, 37_000), true),
-            LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
-                streak: 4
-            }
-        );
-        assert_eq!(gate.fail_streak(), 4);
-        assert_eq!(
-            gate.decide(&a, duration, at(submitted, 41_999), true),
-            LyricsPollDecision::WaitForRetry {
-                wait: Duration::from_secs(5),
-                streak: 4
-            }
-        );
-        assert_eq!(
-            gate.decide(&a, duration, at(submitted, 42_000), true),
+            gate.decide(&a, duration, at(submitted, 38_000), true),
             LyricsPollDecision::SubmitRetry {
-                wait: Duration::from_secs(5),
+                wait: Duration::from_secs(8),
+                streak: 3
+            }
+        );
+
+        // 第四次超时：streak=4 → 等 16 秒。
+        assert_eq!(
+            gate.decide(&a, duration, at(submitted, 46_000), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(16),
                 streak: 4
             }
         );
+        assert_eq!(
+            gate.decide(&a, duration, at(submitted, 62_000), true),
+            LyricsPollDecision::SubmitRetry {
+                wait: Duration::from_secs(16),
+                streak: 4
+            }
+        );
+
+        // 第五次起 30 秒封顶，持续到第 10 次失败后 Exhausted（Idle）。
+        let mut t = 70_000u64;
+        assert_eq!(
+            gate.decide(&a, duration, at(submitted, t), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(30),
+                streak: 5
+            }
+        );
+        let mut streak = 5u32;
+        while streak < 10 {
+            t += 30_000;
+            assert_eq!(
+                gate.decide(&a, duration, at(submitted, t), true),
+                LyricsPollDecision::SubmitRetry {
+                    wait: Duration::from_secs(30),
+                    streak
+                }
+            );
+            t += 8_000;
+            streak += 1;
+            let decision = gate.decide(&a, duration, at(submitted, t), true);
+            if streak >= 10 {
+                assert_eq!(decision, LyricsPollDecision::Idle, "第 10 次失败后不再重试");
+            } else {
+                assert_eq!(
+                    decision,
+                    LyricsPollDecision::WaitForRetry {
+                        wait: Duration::from_secs(30),
+                        streak
+                    }
+                );
+            }
+        }
+        assert_eq!(gate.fail_streak(), 10);
+        for extra in [1_000u64, 60_000, 600_000] {
+            assert_eq!(
+                gate.decide(&a, duration, at(submitted, t + extra), true),
+                LyricsPollDecision::Idle,
+                "尝试上限用尽后永远不再提交"
+            );
+        }
     }
 
     /// 成功结果：清除在途、清零失败计数，之后一直 Idle 不再提交。
@@ -769,8 +854,15 @@ mod tests {
         gate.record_result(&failure_bundle());
         assert_eq!(
             gate.decide(&a, duration, at(base, 250), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(2),
+                streak: 1
+            }
+        );
+        assert_eq!(
+            gate.decide(&a, duration, at(base, 2_200), true),
             LyricsPollDecision::SubmitRetry {
-                wait: Duration::ZERO,
+                wait: Duration::from_secs(2),
                 streak: 1
             }
         );
@@ -808,8 +900,15 @@ mod tests {
         gate.record_result(&failure_bundle());
         assert_eq!(
             gate.decide(&a, duration, at(base, 250), true),
+            LyricsPollDecision::WaitForRetry {
+                wait: Duration::from_secs(2),
+                streak: 1
+            }
+        );
+        assert_eq!(
+            gate.decide(&a, duration, at(base, 2_200), true),
             LyricsPollDecision::SubmitRetry {
-                wait: Duration::ZERO,
+                wait: Duration::from_secs(2),
                 streak: 1
             }
         );
@@ -823,17 +922,17 @@ mod tests {
 
         // reset 后同一首必须重新走完整 200ms 去抖，并从干净状态提交。
         assert_eq!(
-            gate.decide(&a, duration, at(base, 300), true),
+            gate.decide(&a, duration, at(base, 3_000), true),
             LyricsPollDecision::WaitForDuration,
             "reset 后必须重新开始去抖，不能沿用旧观测"
         );
         assert_eq!(
-            gate.decide(&a, duration, at(base, 499), true),
+            gate.decide(&a, duration, at(base, 3_199), true),
             LyricsPollDecision::WaitForDuration,
             "reset 后只累计了 199ms，不能提交"
         );
         assert_eq!(
-            gate.decide(&a, duration, at(base, 500), true),
+            gate.decide(&a, duration, at(base, 3_200), true),
             LyricsPollDecision::SubmitNewTrack,
             "reset 后满 200ms 应重新提交新曲第一发"
         );

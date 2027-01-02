@@ -1780,6 +1780,32 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
 .source-whitelist-item input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .source-empty { font-size: 12px; color: var(--text-2); line-height: 1.45; }
 
+/* ================= v2.8.0：歌词页「来源与本地歌词」 ================= */
+.lyrics-menu { min-width: 220px; }
+.lyrics-field-row { display: block; padding: 12px 16px 14px; }
+.lyrics-field-row > .row-main { margin-bottom: 8px; }
+.lyrics-text-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 34px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--card-border);
+  background: var(--field-bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  letter-spacing: 0;
+  outline: none;
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.lyrics-text-input::placeholder { color: var(--text-3); opacity: 1; }
+.lyrics-text-input:hover { border-color: var(--hairline-strong); }
+.lyrics-text-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+textarea.lyrics-text-input { display: block; min-height: 76px; resize: vertical; }
+.lyrics-retry-input { width: 84px; text-align: center; font-family: var(--font); font-size: 13px; }
+
     /* ============================================================
    P4 搜索浮层 / 命中高亮 / 保存·错误·撤销·重置状态 最终外观
    依据 DESIGN_DETAILED.md §5.13 / §5.14 / §5.16 / §3.8 / §8(P4) 与设计稿：
@@ -2057,7 +2083,7 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
       <div class="nav-caption">个性化</div>
       <nav class="nav-list nav-group" aria-label="个性化">
         <button class="nav-item active" type="button" data-page="appearance" data-keywords="外观 主题 配色 浅色 深色 跟随系统 晨光 月湖 封面 柔光 设置窗口背景 玻璃 磨砂 不透明 图标 避让 悬停 时间 背景" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#ic-palette"/></svg><span>外观</span></button>
-        <button class="nav-item" type="button" data-page="lyrics" data-keywords="歌词 逐字 过渡 过滤 繁简 离线 对齐 颜色 不透明度 换行 整列位移 动画时长"><svg class="icon" aria-hidden="true"><use href="#ic-lyrics"/></svg><span>歌词</span></button>
+        <button class="nav-item" type="button" data-page="lyrics" data-keywords="歌词 逐字 过渡 过滤 繁简 离线 对齐 颜色 不透明度 换行 整列位移 动画时长 来源 本地 目录 在线 重试 译文 音译 管线 逐字优先"><svg class="icon" aria-hidden="true"><use href="#ic-lyrics"/></svg><span>歌词</span></button>
         <button class="nav-item" type="button" data-page="layout" data-keywords="布局 字号 间距 封面 频谱 歌词 宽度 错开 留白 渐隐"><svg class="icon" aria-hidden="true"><use href="#ic-layout"/></svg><span>布局</span></button>
         <button class="nav-item" type="button" data-page="spectrum" data-keywords="频谱 样式 取色 柱数 采样 频率 高度 灵敏度 增益 采集源 频段"><svg class="icon" aria-hidden="true"><use href="#ic-spectrum"/></svg><span>频谱</span></button>
         <button class="nav-item" type="button" data-page="background" data-keywords="背景 底色 纹理 透明度 浓度 风格 模糊"><svg class="icon" aria-hidden="true"><use href="#ic-background"/></svg><span>背景</span></button>
@@ -2449,6 +2475,81 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
             <div class="row">
               <div class="row-main"><span class="label" id="label-lyrics-cache-no-lyrics">无歌词结果缓存</span></div>
               <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_cache_no_lyrics" aria-labelledby="label-lyrics-cache-no-lyrics"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <h2 class="group-title" id="lyrics-sources-title">来源与本地歌词</h2>
+          <div class="card">
+            <div class="row">
+              <div class="row-main"><span class="label" id="label-lyrics-source-netease">网易云音乐</span></div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_source_netease" aria-labelledby="label-lyrics-source-netease"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row">
+              <div class="row-main"><span class="label" id="label-lyrics-source-qq">QQ 音乐</span></div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_source_qq" aria-labelledby="label-lyrics-source-qq"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row">
+              <div class="row-main"><span class="label" id="label-lyrics-source-kugou">酷狗音乐（默认关）</span></div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_source_kugou" aria-labelledby="label-lyrics-source-kugou"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row">
+              <div class="row-main"><span class="label" id="label-lyrics-source-soda">汽水音乐（默认关）</span></div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_source_soda" aria-labelledby="label-lyrics-source-soda"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row">
+              <div class="row-main"><span class="label" id="label-lyrics-prefer-word-by-word">逐字优先</span></div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_prefer_word_by_word" aria-labelledby="label-lyrics-prefer-word-by-word"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-lyrics-online-rule">在线取词规则</span>
+                <span class="desc">默认综合播放来源与逐字优先；其它档位改变多源请求方式。</span>
+              </div>
+              <div class="row-side"><button class="mini-select" type="button" id="lyrics-online-rule-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="lyrics-online-rule-menu" aria-labelledby="label-lyrics-online-rule lyrics-online-rule-label"><span id="lyrics-online-rule-label">默认</span><svg class="icon" aria-hidden="true"><use href="#ic-chevron"/></svg></button></div>
+            </div>
+            <div class="row lyrics-field-row">
+              <div class="row-main">
+                <label class="label" id="label-lyrics-source-priority" for="lyrics-source-priority-input">来源优先级</label>
+                <span class="desc">逗号分隔的来源顺序，例如 netease,qq,kugou,soda；留空 = 默认顺序。</span>
+              </div>
+              <input class="lyrics-text-input" id="lyrics-source-priority-input" type="text" data-lyrics-text="lyrics_source_priority" placeholder="netease,qq,kugou,soda" aria-labelledby="label-lyrics-source-priority" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-lyrics-pipeline-v2">歌词 v2 管线（灰度）</span>
+                <span class="desc">本地灰度开关；关闭后回退旧版单源取词路径。</span>
+              </div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_pipeline_v2" aria-labelledby="label-lyrics-pipeline-v2"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row lyrics-field-row">
+              <div class="row-main">
+                <label class="label" id="label-lyrics-local-directories" for="lyrics-local-directories-input">本地歌词目录</label>
+                <span class="desc">每行一个目录（也可用分号分隔）；不校验目录是否存在。</span>
+              </div>
+              <textarea class="lyrics-text-input" id="lyrics-local-directories-input" data-lyrics-text="lyrics_local_directories" rows="3" placeholder="每行一个目录" aria-labelledby="label-lyrics-local-directories" spellcheck="false"></textarea>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-lyrics-local-mode">本地歌词库模式</span>
+                <span class="desc">关闭 / 仅兜底（在线没有正文时才用本地）/ 本地优先（高置信本地结果优先于在线）。</span>
+              </div>
+              <div class="row-side"><button class="mini-select" type="button" id="lyrics-local-mode-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="lyrics-local-mode-menu" aria-labelledby="label-lyrics-local-mode lyrics-local-mode-label"><span id="lyrics-local-mode-label">仅兜底</span><svg class="icon" aria-hidden="true"><use href="#ic-chevron"/></svg></button></div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-lyrics-bilingual-coexist">译文与音译并存</span>
+                <span class="desc">同时存在译文与音译时两者都保留为第二行候选；关闭后只保留其中一种。</span>
+              </div>
+              <div class="row-side"><label class="switch"><input type="checkbox" data-key="lyrics_bilingual_coexist" aria-labelledby="label-lyrics-bilingual-coexist"><span class="sw-track"><span class="sw-knob"></span></span></label></div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <label class="label" id="label-lyrics-retry-budget" for="lyrics-retry-budget-input">失败重试预算</label>
+                <span class="desc">可设置 0–10 次；0 表示使用默认上限（10 次）。</span>
+              </div>
+              <div class="row-side"><input class="lyrics-text-input lyrics-retry-input" id="lyrics-retry-budget-input" type="number" min="0" max="10" step="1" inputmode="numeric" data-lyrics-number="lyrics_retry_budget" placeholder="0" aria-labelledby="label-lyrics-retry-budget"></div>
             </div>
           </div>
         </div>
@@ -2931,6 +3032,41 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
   </button>
 </div>
 
+<!-- v2.8.0 歌词页下拉：在线取词规则 + 本地歌词库模式（fixed 定位，放在 .app 内继承主题变量） -->
+<div class="mini-menu lyrics-menu" id="lyrics-online-rule-menu" role="listbox" aria-label="在线取词规则" hidden>
+  <button class="mini-option" type="button" role="option" data-lyrics-online-rule="default" aria-selected="true" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">默认</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+  <button class="mini-option" type="button" role="option" data-lyrics-online-rule="sequential" aria-selected="false" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">顺序逐个尝试</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+  <button class="mini-option" type="button" role="option" data-lyrics-online-rule="parallel_ordered" aria-selected="false" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">并行按优先级</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+  <button class="mini-option" type="button" role="option" data-lyrics-online-rule="parallel_first_available" aria-selected="false" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">并行首个可用</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+</div>
+
+<div class="mini-menu lyrics-menu" id="lyrics-local-mode-menu" role="listbox" aria-label="本地歌词库模式" hidden>
+  <button class="mini-option" type="button" role="option" data-lyrics-local-mode="disabled" aria-selected="false" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">关闭</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+  <button class="mini-option" type="button" role="option" data-lyrics-local-mode="fallback_only" aria-selected="true" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">仅兜底</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+  <button class="mini-option" type="button" role="option" data-lyrics-local-mode="first" aria-selected="false" tabindex="-1">
+    <span class="opt-text"><span class="opt-name">本地优先</span></span>
+    <svg class="icon opt-check" aria-hidden="true"><use href="#ic-check"/></svg>
+  </button>
+</div>
+
 <!-- 播放来源页下拉（动态填充选项） -->
 <div class="mini-menu source-menu" id="source-preferred-menu" role="listbox" aria-label="优先应用" hidden></div>
 <div class="mini-menu source-menu" id="source-manual-menu" role="listbox" aria-label="手选来源" hidden></div>
@@ -3020,9 +3156,20 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
   var lyricsConversionMenu = document.getElementById('lyrics-conversion-menu');
   var lyricsConversionOptions = Array.prototype.slice.call(document.querySelectorAll('.mini-option[data-lyrics-conversion]'));
   var lyricsOpacityOptions = Array.prototype.slice.call(document.querySelectorAll('.mini-option[data-lyrics-opacity]'));
+  var lyricsOnlineRuleButton = document.getElementById('lyrics-online-rule-button');
+  var lyricsOnlineRuleLabel = document.getElementById('lyrics-online-rule-label');
+  var lyricsOnlineRuleMenu = document.getElementById('lyrics-online-rule-menu');
+  var lyricsOnlineRuleOptions = Array.prototype.slice.call(document.querySelectorAll('.mini-option[data-lyrics-online-rule]'));
+  var lyricsLocalModeButton = document.getElementById('lyrics-local-mode-button');
+  var lyricsLocalModeLabel = document.getElementById('lyrics-local-mode-label');
+  var lyricsLocalModeMenu = document.getElementById('lyrics-local-mode-menu');
+  var lyricsLocalModeOptions = Array.prototype.slice.call(document.querySelectorAll('.mini-option[data-lyrics-local-mode]'));
+  var lyricsTextInputs = Array.prototype.slice.call(document.querySelectorAll('[data-lyrics-text]'));
+  var lyricsNumberInputs = Array.prototype.slice.call(document.querySelectorAll('[data-lyrics-number]'));
   var lyricsSwitchKeys = ['lyrics_enabled', 'lyrics_karaoke_enabled', 'lyrics_animate_centering', 'lyrics_filter_credits',
     'lyrics_filter_placeholders', 'lyrics_hide_kana', 'lyrics_hide_brackets', 'lyrics_offline', 'lyrics_cache_no_lyrics',
-    'lyrics_center_last_only'];
+    'lyrics_center_last_only', 'lyrics_source_netease', 'lyrics_source_qq', 'lyrics_source_kugou', 'lyrics_source_soda',
+    'lyrics_prefer_word_by_word', 'lyrics_pipeline_v2', 'lyrics_bilingual_coexist'];
 
   var PAGE_ORDER = pages.map(function (p) { return p.getAttribute('data-page'); });
   var MATERIAL_LABELS = { transparent: '透明', frosted: '磨砂' };
@@ -4211,6 +4358,18 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
     si('lyrics-conversion', 'lyrics', '繁简转换', '歌词 · 内容与离线', '繁简转换 简体 繁体 不转换 简繁 繁简 conversion', '#lyrics-conversion-button'),
     si('lyrics-offline', 'lyrics', '完全离线模式', '歌词 · 内容与离线', '完全离线模式 离线 离线模式 断网 不联网 offline', 'input[data-key="lyrics_offline"]'),
     si('cache-no-lyrics', 'lyrics', '无歌词结果缓存', '歌词 · 内容与离线', '无歌词结果缓存 无歌词缓存 缓存 cache', 'input[data-key="lyrics_cache_no_lyrics"]'),
+    si('lyrics-source-netease', 'lyrics', '歌词来源：网易云音乐', '歌词 · 来源与本地歌词', '歌词来源 在线来源 网易云 网易云音乐 netease 在线源', 'input[data-key="lyrics_source_netease"]'),
+    si('lyrics-source-qq', 'lyrics', '歌词来源：QQ 音乐', '歌词 · 来源与本地歌词', '歌词来源 在线来源 QQ音乐 QQ qq 在线源', 'input[data-key="lyrics_source_qq"]'),
+    si('lyrics-source-kugou', 'lyrics', '歌词来源：酷狗音乐', '歌词 · 来源与本地歌词', '歌词来源 在线来源 酷狗 酷狗音乐 kugou 在线源 默认关', 'input[data-key="lyrics_source_kugou"]'),
+    si('lyrics-source-soda', 'lyrics', '歌词来源：汽水音乐', '歌词 · 来源与本地歌词', '歌词来源 在线来源 汽水 汽水音乐 soda 在线源 默认关', 'input[data-key="lyrics_source_soda"]'),
+    si('lyrics-prefer-word-by-word', 'lyrics', '逐字优先', '歌词 · 来源与本地歌词', '逐字优先 逐字 优先 逐字歌词 卡拉ok karaoke prefer word', 'input[data-key="lyrics_prefer_word_by_word"]'),
+    si('lyrics-online-rule', 'lyrics', '在线取词规则', '歌词 · 来源与本地歌词', '在线取词规则 取词规则 在线规则 顺序 并行 优先级 首个可用 rule', '#lyrics-online-rule-button'),
+    si('lyrics-source-priority', 'lyrics', '来源优先级', '歌词 · 来源与本地歌词', '来源优先级 优先级 来源顺序 顺序 priority', '#lyrics-source-priority-input'),
+    si('lyrics-pipeline-v2', 'lyrics', '歌词 v2 管线（灰度）', '歌词 · 来源与本地歌词', 'v2 管线 歌词管线 灰度 管线 旧版 回退 pipeline', 'input[data-key="lyrics_pipeline_v2"]'),
+    si('lyrics-local-directories', 'lyrics', '本地歌词目录', '歌词 · 来源与本地歌词', '本地歌词目录 本地歌词 本地目录 歌词目录 目录 本地库 local', '#lyrics-local-directories-input'),
+    si('lyrics-local-mode', 'lyrics', '本地歌词库模式', '歌词 · 来源与本地歌词', '本地歌词库模式 本地库 本地模式 兜底 优先 关闭 local mode', '#lyrics-local-mode-button'),
+    si('lyrics-bilingual-coexist', 'lyrics', '译文与音译并存', '歌词 · 来源与本地歌词', '译文与音译并存 译文 音译 翻译 罗马音 双语 并存 bilingual', 'input[data-key="lyrics_bilingual_coexist"]'),
+    si('lyrics-retry-budget', 'lyrics', '失败重试预算', '歌词 · 来源与本地歌词', '失败重试预算 重试预算 重试 次数 预算 retry', '#lyrics-retry-budget-input'),
     si('lyrics-alignment', 'lyrics', '歌词对齐', '歌词 · 对齐与过渡', '歌词对齐 对齐 左对齐 居中 右对齐 alignment', '[role="radiogroup"][aria-labelledby="label-lyrics-align"]', '.seg[tabindex="0"]', '[role="radiogroup"][aria-labelledby="label-lyrics-align"]'),
     si('lyrics-feather', 'lyrics', '过渡带宽度', '歌词 · 对齐与过渡', '过渡带宽度 过渡带 柔边 硬切 渐变宽度 滑块 feather', '#lyrics-feather-range', '', '#lyrics-feather-row'),
     si('lyrics-center-last', 'lyrics', '只在最后一句居中', '歌词 · 对齐与过渡', '只在最后一句居中 最后一句 尾句居中 两行之间 交叉轴 居中', 'input[data-key="lyrics_center_last_only"]'),
@@ -4749,6 +4908,8 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
   var LYRICS_SWATCH_LIGHT = { white: true, 'warm-gold': true, 'sky-blue': true, rose: true, mint: true, 'warm-orange': true, coral: true, lavender: true, lime: true, cream: true, 'mist-blue': true };
   var LYRICS_CONVERSION_LABELS = { none: '不转换', simplified: '简体', traditional: '繁体' };
   var LYRICS_OPACITY_LABELS = { '100': '100%', '90': '90%', '80': '80%', '70': '70%', '60': '60%', '50': '50%', '30': '30%' };
+  var LYRICS_ONLINE_RULE_LABELS = { default: '默认', sequential: '顺序逐个尝试', parallel_ordered: '并行按优先级', parallel_first_available: '并行首个可用' };
+  var LYRICS_LOCAL_MODE_LABELS = { disabled: '关闭', fallback_only: '仅兜底', first: '本地优先' };
   // 过渡带 7 个止位；非档位历史值（旧版本可能写入任意 0..100）吸附到最近档位，
   // 并列取小 —— 与 web_settings.rs 的 snap_lyrics_feather_percent 同口径
   // （7→5、8→10、25→20、40→30）。只影响设置页显示口径（radio 必须有选中项、
@@ -4841,6 +5002,38 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
       opt.setAttribute('aria-selected', opt.getAttribute('data-lyrics-conversion') === conversion ? 'true' : 'false');
     });
     if (lyricsConversionLabel) lyricsConversionLabel.textContent = LYRICS_CONVERSION_LABELS[conversion];
+
+    // v2.8.0 歌词升级 v15：在线取词规则 / 本地库模式 / 文本与数字输入按 state.config 回显。
+    var onlineRule = config.lyrics_online_rule;
+    if (LYRICS_ONLINE_RULE_LABELS[onlineRule] === undefined) onlineRule = 'default';
+    lyricsOnlineRuleOptions.forEach(function (opt) {
+      opt.setAttribute('aria-selected', opt.getAttribute('data-lyrics-online-rule') === onlineRule ? 'true' : 'false');
+    });
+    if (lyricsOnlineRuleLabel) lyricsOnlineRuleLabel.textContent = LYRICS_ONLINE_RULE_LABELS[onlineRule];
+
+    var localMode = config.lyrics_local_mode;
+    if (LYRICS_LOCAL_MODE_LABELS[localMode] === undefined) localMode = 'fallback_only';
+    lyricsLocalModeOptions.forEach(function (opt) {
+      opt.setAttribute('aria-selected', opt.getAttribute('data-lyrics-local-mode') === localMode ? 'true' : 'false');
+    });
+    if (lyricsLocalModeLabel) lyricsLocalModeLabel.textContent = LYRICS_LOCAL_MODE_LABELS[localMode];
+
+    lyricsTextInputs.forEach(function (input) {
+      var key = input.getAttribute('data-lyrics-text');
+      if (!Object.prototype.hasOwnProperty.call(config, key)) return;
+      // 正在输入时不覆盖，避免保存回执 / 诊断轮询等 state 推送打断键入。
+      if (document.activeElement === input) return;
+      var next = (config[key] === null || config[key] === undefined) ? '' : String(config[key]);
+      if (input.value !== next) input.value = next;
+    });
+    lyricsNumberInputs.forEach(function (input) {
+      var key = input.getAttribute('data-lyrics-number');
+      if (!Object.prototype.hasOwnProperty.call(config, key)) return;
+      if (document.activeElement === input) return;
+      var raw = Number(config[key]);
+      var next = isFinite(raw) ? Math.max(0, Math.min(10, Math.round(raw))) : 0;
+      if (input.value !== String(next)) input.value = String(next);
+    });
   }
 
   // 歌词页控件接线 ------------------------------------------------------------
@@ -4944,6 +5137,12 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
     wireLyricsMenu(lyricsConversionButton, lyricsConversionMenu, lyricsConversionOptions, function (opt) {
       return ['lyrics_conversion', opt.getAttribute('data-lyrics-conversion')];
     }),
+    wireLyricsMenu(lyricsOnlineRuleButton, lyricsOnlineRuleMenu, lyricsOnlineRuleOptions, function (opt) {
+      return ['lyrics_online_rule', opt.getAttribute('data-lyrics-online-rule')];
+    }),
+    wireLyricsMenu(lyricsLocalModeButton, lyricsLocalModeMenu, lyricsLocalModeOptions, function (opt) {
+      return ['lyrics_local_mode', opt.getAttribute('data-lyrics-local-mode')];
+    }),
     wireLyricsMenu(document.getElementById('lyrics-lit-opacity-button'), document.getElementById('lyrics-lit-opacity-menu'),
       lyricsOpacityOptions.filter(function (o) { return o.getAttribute('data-opacity-kind') === 'lit'; }),
       function (opt) { return ['lyrics_lit_opacity', Number(opt.getAttribute('data-lyrics-opacity'))]; }),
@@ -4956,6 +5155,28 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
       if (!m.isOpen()) return;
       if (m.menu.contains(event.target) || m.button.contains(event.target)) return;
       m.close(false);
+    });
+  });
+
+  // v2.8.0 歌词升级 v15：来源优先级 / 本地歌词目录（change 落盘）与重试预算（0–10 整数，change 落盘）。
+  lyricsTextInputs.forEach(function (input) {
+    input.addEventListener('change', function () {
+      postLyrics(input.getAttribute('data-lyrics-text'), input.value);
+    });
+  });
+  lyricsNumberInputs.forEach(function (input) {
+    input.addEventListener('change', function () {
+      var key = input.getAttribute('data-lyrics-number');
+      var current = (state && state.config && typeof state.config[key] === 'number') ? state.config[key] : 0;
+      var raw = String(input.value).trim();
+      var parsed = Number(raw);
+      if (raw === '' || !isFinite(parsed) || Math.floor(parsed) !== parsed) {
+        input.value = String(current);
+        return;
+      }
+      parsed = Math.max(0, Math.min(10, parsed));
+      input.value = String(parsed);
+      postLyrics(key, parsed);
     });
   });
 
@@ -5286,6 +5507,11 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
             litOpacityText: document.getElementById('lyrics-lit-opacity-label') ? document.getElementById('lyrics-lit-opacity-label').textContent : '',
             restOpacityText: document.getElementById('lyrics-rest-opacity-label') ? document.getElementById('lyrics-rest-opacity-label').textContent : '',
             conversionText: lyricsConversionLabel ? lyricsConversionLabel.textContent : '',
+            onlineRuleText: lyricsOnlineRuleLabel ? lyricsOnlineRuleLabel.textContent : '',
+            localModeText: lyricsLocalModeLabel ? lyricsLocalModeLabel.textContent : '',
+            sourcePriority: document.getElementById('lyrics-source-priority-input') ? document.getElementById('lyrics-source-priority-input').value : '',
+            localDirectories: document.getElementById('lyrics-local-directories-input') ? document.getElementById('lyrics-local-directories-input').value : '',
+            retryBudget: document.getElementById('lyrics-retry-budget-input') ? document.getElementById('lyrics-retry-budget-input').value : '',
             switches: (function () {
               var out = {};
               lyricsSwitchKeys.forEach(function (k) {
