@@ -53,9 +53,9 @@ Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合�
 
 上述复用不改变第 2 节 Lyricify-Lyrics-Helper（Apache-2.0）的归属，两套署名并存。
 
-### 1.3 酷狗播放时钟代码复用（GPL-3.0-only，commit `4551aff`，v2.8.0 增强）
+### 1.3 播放器位置时钟代码复用（GPL-3.0-only，commit `4551aff`，v2.8.0 增强）
 
-为修正酷狗音乐在任务栏歌词与进度上的不同步（酷狗 SMTC `TimelineProperties` 在本机恒报 0），经用户明确授权放开「不读进程内存」限制（仅限酷狗播放位置同步），整体移植/改编了 AF-Desktop commit `4551aff` 的酷狗只读播放时钟。所有 Win32 调用均为只读（`ReadProcessMemory` / `VirtualQueryEx` / Toolhelp 模块枚举），不写进程内存、不注入、不读注册表或浏览器数据。文件头均保留 SPDX 与来源注释，原版权归 AmorFate 及贡献者所有：
+为修正部分客户端在任务栏歌词与进度上的不同步（其 SMTC `TimelineProperties` 恒报 0），经用户明确授权放开「不读进程内存」限制（仅限播放位置同步），整体移植/改编了 AF-Desktop commit `4551aff` 的只读播放时钟。所有 Win32 调用均为只读（`ReadProcessMemory` / `VirtualQueryEx` / Toolhelp 模块枚举），不写进程内存、不注入、不读注册表或浏览器数据。文件头均保留 SPDX 与来源注释，原版权归 AmorFate 及贡献者所有：
 
 - `crates/meowody-media/src/kugou/adapter.rs` ← `apps/af-runtime/src/kugou.rs`（PE 构建指纹布局、双读一致校验、私有内存时长扫描、签名回退；按本机酷狗 `20.1.75.28047` 适配了主进程单例根指针校验与 `kgplayer.dll + 0x3949f8` 的 f64 秒进度读取）
 - `crates/meowody-media/src/kugou/media_kugou.rs` ← `apps/af-runtime/src/media/kugou.rs`（酷狗独立读数与 SMTC 优先合并）
@@ -74,7 +74,7 @@ Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合�
 
 ### 歌词来源
 
-在线歌词搜索功能通过公开接口访问第三方歌词服务：默认启用网易云音乐与 QQ 音乐；酷狗音乐与汽水音乐已适配，默认关闭、可在设置中手动开启。这些服务的名称、歌词内容与相关数据的权利归各自权利人所有；本项目不声称对这些内容拥有任何权利。第三方接口可能变更、限流或不可用（酷狗/汽水等匿名端点在特定网络环境下可能返回空响应），本项目不保证检索结果长期可用。项目本身不内置任何歌词内容。
+在线歌词搜索功能通过公开接口访问第三方歌词服务：目前适配网易云音乐与 QQ 音乐。这些服务的名称、歌词内容与相关数据的权利归各自权利人所有；本项目不声称对这些内容拥有任何权利。第三方接口可能变更、限流或不可用，本项目不保证检索结果长期可用。项目本身不内置任何歌词内容。
 
 ## 3. Rust 依赖组件
 
