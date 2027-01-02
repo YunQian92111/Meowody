@@ -44,8 +44,6 @@ pub struct Capabilities {
     pub can_previous: bool,
     /// 可以下一首。
     pub can_next: bool,
-    /// **可以 seek**（AC-3.6 的判据）。
-    pub can_seek: bool,
 }
 
 impl Capabilities {
@@ -55,7 +53,6 @@ impl Capabilities {
         can_pause: false,
         can_previous: false,
         can_next: false,
-        can_seek: false,
     };
 
     /// 「播放/暂停」按钮是否可点（任一方向可用即可）。
@@ -71,10 +68,6 @@ pub struct Timeline {
     pub position: Duration,
     /// 总时长。
     pub duration: Duration,
-    /// 可 seek 的起点。
-    pub min_seek: Duration,
-    /// 可 seek 的终点。
-    pub max_seek: Duration,
     /// 这份位置数据是什么时候采的（用来做播放中的外推）。
     pub captured_at: Option<std::time::Instant>,
     /// 播放器上报的 `LastUpdatedTime` 距今多久（`None` = 未上报）。
@@ -101,11 +94,7 @@ impl Timeline {
     ///
     /// 真正影响画面的只有位置与时长：位置推进该重绘，其余噪声不该。
     pub fn same_content(&self, other: &Self) -> bool {
-        self.position == other.position
-            && self.duration == other.duration
-            && self.min_seek == other.min_seek
-            && self.max_seek == other.max_seek
-            && self.updated_year == other.updated_year
+        self.position == other.position && self.duration == other.duration && self.updated_year == other.updated_year
     }
 
     /// 进度比例（0..=1）。时长未知或为 0 时返回 0。
@@ -171,6 +160,29 @@ impl Artwork {
     }
 }
 
+/// 多会话目录中的一个播放来源候选（只读展示；选择由 `directory::Directory` 维护）。
+///
+/// S6：`MediaSnapshot` 同时携带候选列表与 `selection_key`，供「播放来源」子菜单
+/// 展示手选来源、偏好应用与白名单。这里只含通用 SMTC 身份与当前曲目展示字段，
+/// 不包含任何具体音乐软件语义。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourceCandidate {
+    /// 会话稳定 key（子进程分配）。
+    pub key: String,
+    /// 归一化来源标识（通用 AUMID 小写去 `.exe`）。
+    pub source_id: String,
+    /// 原始来源 AUMID（菜单显示名）。
+    pub source_app_id: String,
+    /// 当前曲目标题（可能为空）。
+    pub title: String,
+    /// 当前曲目艺术家（可能为空）。
+    pub artist: String,
+    /// 是否正在播放。
+    pub playing: bool,
+    /// 元数据/会话是否处于恢复中。
+    pub recovering: bool,
+}
+
 /// 一次快照：界面上所有媒体相关信息的只读副本。
 ///
 /// 由 `smtc` 线程构造，经 `arc_swap` 发布给其他线程。
@@ -188,6 +200,12 @@ pub struct MediaSnapshot {
     pub album: String,
     /// 来源应用的 AUMID（用于判断是不是网易云/QQ，§FR-5）。
     pub source_app_id: String,
+    /// 可选播放来源候选列表（S6：多会话目录；按白名单过滤后）。
+    pub candidates: Vec<SourceCandidate>,
+    /// 当前选中的会话 key（`None` = 无可用会话）。
+    pub selection_key: Option<String>,
+    /// 当前选中是否来自用户手选（S6：`Directory` 的手选态；策略变化或新活动会清除）。
+    pub selection_manual: bool,
     /// 能力标志。
     pub caps: Capabilities,
     /// 时间线。
@@ -213,6 +231,9 @@ impl PartialEq for MediaSnapshot {
             && self.artist == other.artist
             && self.album == other.album
             && self.source_app_id == other.source_app_id
+            && self.candidates == other.candidates
+            && self.selection_key == other.selection_key
+            && self.selection_manual == other.selection_manual
             && self.caps == other.caps
             && self.timeline.same_content(&other.timeline)
             && self.artwork == other.artwork
@@ -223,21 +244,6 @@ impl MediaSnapshot {
     /// 无会话的空快照。
     pub fn empty() -> Self {
         Self::default()
-    }
-
-    /// 进度条是否应该**整体隐藏**（AC-3.6）。
-    ///
-    /// # 判定口径
-    ///
-    /// 三条件同时满足才显示：
-    /// 1. 有活动会话；
-    /// 2. 该会话声明可以 seek（`caps.can_seek`）；
-    /// 3. 有时长信息。
-    ///
-    /// 只要有一条不满足就**整体隐藏**——需求原文：「不显示、不可拖、不置灰、不报错、
-    /// 不写错误日志」。这个函数是 AC-3.6 的唯一判定点，纯函数、可注入假快照单测。
-    pub fn progress_visible(&self) -> bool {
-        self.has_session && self.caps.can_seek && self.timeline.has_duration()
     }
 
     /// 是否有可显示的封面。
@@ -356,84 +362,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_snapshot_has_no_session_and_hides_progress() {
+    fn empty_snapshot_has_no_session() {
         let s = MediaSnapshot::empty();
         assert!(!s.has_session);
-        assert!(!s.progress_visible());
         assert!(!s.has_artwork());
         assert_eq!(s.state, PlaybackState::Closed);
-    }
-
-    /// AC-3.6 的核心：`can_seek == false` 时必须整体隐藏。
-    #[test]
-    fn ac_3_6_progress_hidden_when_cannot_seek() {
-        let s = MediaSnapshot {
-            has_session: true,
-            caps: Capabilities {
-                can_seek: false,
-                can_play: true,
-                ..Default::default()
-            },
-            timeline: Timeline {
-                duration: Duration::from_secs(200),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(!s.progress_visible(), "can_seek=false 必须隐藏进度条");
-    }
-
-    /// 能 seek 但没时长：同样隐藏（没东西可画）。
-    #[test]
-    fn progress_hidden_without_duration() {
-        let s = MediaSnapshot {
-            has_session: true,
-            caps: Capabilities {
-                can_seek: true,
-                ..Default::default()
-            },
-            timeline: Timeline::default(),
-            ..Default::default()
-        };
-        assert!(!s.progress_visible());
-    }
-
-    /// 三个条件都满足才显示。
-    #[test]
-    fn progress_visible_when_all_conditions_met() {
-        let s = MediaSnapshot {
-            has_session: true,
-            caps: Capabilities {
-                can_seek: true,
-                ..Default::default()
-            },
-            timeline: Timeline {
-                duration: Duration::from_secs(200),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(s.progress_visible());
-    }
-
-    /// 切到能 seek 的会话后必须自动重新出现（AC-3.6 后半句）。
-    #[test]
-    fn ac_3_6_progress_reappears_after_capability_change() {
-        let mut s = MediaSnapshot {
-            has_session: true,
-            caps: Capabilities {
-                can_seek: false,
-                ..Default::default()
-            },
-            timeline: Timeline {
-                duration: Duration::from_secs(100),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(!s.progress_visible());
-        s.caps.can_seek = true;
-        assert!(s.progress_visible(), "能力恢复后必须自动重新出现");
     }
 
     #[test]
@@ -554,5 +487,50 @@ mod tests {
             ..Default::default()
         };
         assert!(!s2.is_paused(), "无会话时不算暂停");
+    }
+
+    #[test]
+    fn candidates_and_selection_key_affect_snapshot_equality() {
+        let base = MediaSnapshot {
+            has_session: true,
+            title: "歌".into(),
+            selection_key: Some("smtc-1".into()),
+            candidates: vec![SourceCandidate {
+                key: "smtc-1".into(),
+                source_id: "app-a".into(),
+                source_app_id: "AppA.exe".into(),
+                title: "歌".into(),
+                artist: "歌手".into(),
+                playing: true,
+                recovering: false,
+            }],
+            ..Default::default()
+        };
+        // 封面采样噪音/代际不影响相等性，但候选与选中 key 变化必须触发重绘/菜单刷新。
+        let same = MediaSnapshot {
+            generation: 99,
+            ..base.clone()
+        };
+        assert_eq!(base, same, "只有 generation 不同时不应判为不同");
+
+        let mut extra = base.clone();
+        extra.candidates.push(SourceCandidate {
+            key: "smtc-2".into(),
+            source_id: "app-b".into(),
+            source_app_id: "AppB.exe".into(),
+            title: "另一首".into(),
+            artist: "B".into(),
+            playing: false,
+            recovering: false,
+        });
+        assert_ne!(base, extra, "候选列表变化必须被快照相等性检测到");
+
+        let mut selected = base.clone();
+        selected.selection_key = Some("smtc-2".into());
+        assert_ne!(base, selected, "selection_key 变化必须被快照相等性检测到");
+
+        let mut manual = base.clone();
+        manual.selection_manual = true;
+        assert_ne!(base, manual, "手选态变化必须被快照相等性检测到");
     }
 }

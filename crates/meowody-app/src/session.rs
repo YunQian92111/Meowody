@@ -41,7 +41,7 @@ use meowody_core::{
 };
 use meowody_lyrics::{LyricsBundle, LyricsRequest, LyricsWorker};
 use meowody_media::{
-    Artwork, ElogWorker, MediaSnapshot, ResolvedTimeline, SessionWorker, TimelineResolver,
+    Artwork, ElogWorker, MediaSnapshot, ResolvedTimeline, SessionWorker, TimelineResolver, WorkerHealth,
     artwork::{COVER_FADE_FRAMES, COVER_MIN_VISIBLE_FRAMES, artwork_from_rgba, blend_cover, cover_fade_ease},
     clock,
     elog_tail::now_uptime_ms,
@@ -657,7 +657,7 @@ pub struct Session {
     resolver: TimelineResolver,
     /// 当前用于绘制的解析后时间线。
     timeline: ResolvedTimeline,
-    /// 鼠标交互状态机（拖动、按钮按压）。
+    /// 鼠标交互状态机（封面与按钮的按压判定；进度条只读）。
     interaction: Interaction,
     /// 当前主题。
     theme: Theme,
@@ -820,7 +820,7 @@ impl std::fmt::Debug for Session {
             .field("frames", &self.frames)
             .field("title", &self.snapshot.title)
             .field("state", &self.snapshot.state)
-            .field("progress_visible", &self.snapshot.progress_visible())
+            .field("has_session", &self.snapshot.has_session)
             .finish_non_exhaustive()
     }
 }
@@ -1146,6 +1146,10 @@ impl Session {
                 None
             }
         };
+        if let Some(w) = worker.as_ref() {
+            // S6：把持久化的「播放来源」策略（自动 / 最近会话 / 偏好应用 / 白名单）在启动时下发给看门线程。
+            let _ = w.set_policy(crate::media_sources::policy_from_config(&config.media_sources));
+        }
 
         // 音频工作线程（M6）：与 SMTC 同样处理——起不来就只记 warn，频谱恒零，
         // 媒体条其余五类内容照常工作。这是 §8.2「采集线程崩溃不能拖垮主程序」的要求。
@@ -1361,14 +1365,42 @@ impl Session {
 
     /// v2.1 U11/B3：把方向 / 减少动效 / 高对比 / 热键真实注册状态同步进 SettingsShared 的 meta。
     fn sync_settings_meta(&self) {
-        self.settings.set_ui_meta(ui_meta_for(
+        let mut meta = ui_meta_for(
             self.placement.edge,
             self.motion_tier,
             self.high_contrast,
             self.applied_config.hotkeys.enabled,
             self.hotkeys.registered().len(),
             self.hotkeys.bindings().len(),
-        ));
+        );
+        meta.media_sources = crate::media_sources::source_ui_meta(&self.snapshot, &self.applied_config.media_sources);
+        self.settings.set_ui_meta(meta);
+    }
+
+    /// 把设置页保存的手选来源恢复到当前候选上。
+    ///
+    /// 手选按 `source_id` 持久化：重启后、来源重新出现或自动策略把手选清掉时，
+    /// 只要匹配且未被白名单拦下的候选存在，就重新选中它。没有匹配项时保持现状，
+    /// 等下一次媒体快照再试（设置页会显示「等待来源出现」）。
+    fn reconcile_manual_source(&mut self) {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let config = &self.applied_config.media_sources;
+        let Some(candidate) = crate::media_sources::manual_candidate(&self.snapshot, config) else {
+            return;
+        };
+        let key = candidate.key.clone();
+        if self.snapshot.selection_manual && self.snapshot.selection_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let accepted = worker.select_source(Some(key.as_str()));
+        if accepted {
+            tracing::info!(key = %key, source_id = %candidate.source_id, "播放来源：恢复持久化的手选来源");
+            // 手选后立刻刷新一次快照（不等 20Hz 轮询），让界面尽快切到所选来源。
+            self.last_media_poll = Instant::now() - MEDIA_POLL_INTERVAL;
+            self.needs_redraw = true;
+        }
     }
 
     /// 按配置的主题档位选一套配色。
@@ -1511,7 +1543,7 @@ impl Session {
         // 媒体 / 频谱数据频率仍固定在 20Hz，不用显示帧率去空转轮询。
         self.sync_frame_clock(self.sink.has_pending());
 
-        // 3) 鼠标事件（M5：拖动进度条、点按钮）
+        // 3) 鼠标事件（封面按压播放/暂停、按钮点按；进度条不响应点击或拖拽）
         self.handle_input();
 
         // 4) 媒体快照 + 进度推进（20 Hz）
@@ -1701,12 +1733,6 @@ impl Session {
             }
             TrayAction::OpenSettings => {
                 self.open_settings();
-                None
-            }
-            TrayAction::OpenAbout => {
-                if let Err(e) = meowody_win::settings::show_about() {
-                    tracing::warn!("打开关于窗口失败：{e}");
-                }
                 None
             }
             TrayAction::OpenLogFolder => {
@@ -1969,6 +1995,20 @@ impl Session {
         // 注册状态）；生效后 `hotkeys.enabled` 要等下一轮才写盘，与其它配置共用防抖。
         if new.hotkeys.enabled != old.hotkeys.enabled {
             self.sync_hotkeys();
+        }
+
+        // S6：WebView 设置页（或外部配置）改了「播放来源」策略 / 白名单 / 手选目标时同步给 SMTC 看门线程。
+        if new.media_sources != old.media_sources {
+            if let Some(worker) = self.worker.as_ref() {
+                let _ = worker.set_policy(crate::media_sources::policy_from_config(&new.media_sources));
+                if new.media_sources.manual_source.is_none() && old.media_sources.manual_source.is_some() {
+                    let _ = worker.select_source(None);
+                }
+            }
+            if new.media_sources.manual_source.is_some() {
+                self.reconcile_manual_source();
+            }
+            self.sync_settings_meta();
         }
 
         // A-6：字号 / 图标避让改了的，必须重算落位与尺寸。
@@ -2416,7 +2456,7 @@ impl Session {
 
     /// 下一次醒来的间隔。
     ///
-    /// - 忙（要画 / 播放中 / 频谱在动 / 拖动中）⇒ 20 Hz（50 ms）——
+    /// - 忙（要画 / 播放中 / 频谱在动）⇒ 20 Hz（50 ms）——
     ///   AC-4.5 明确不许降到 10 Hz，所以这就是下限；
     /// - 静止且暂停 ⇒ 500 ms（AC-NF1.6 要求所有周期任务 ≥500 ms，
     ///   这一档正好满足；媒体轮询本身是 50 ms，但它只在有会话时才需要精度）。
@@ -2898,10 +2938,12 @@ impl Session {
             && snap != self.snapshot
         {
             tracing::debug!(
+                event = "MOW-MEDIA-100",
+                result = if snap.has_session { "changed" } else { "empty" },
                 title = %snap.title,
                 artist = %snap.artist,
                 state = ?snap.state,
-                progress_visible = snap.progress_visible(),
+                has_session = snap.has_session,
                 "媒体快照变化"
             );
             // v2.2 P2-8：记下「当前 SMTC 曲目（标题+歌手）是什么时候出现的」——
@@ -2916,6 +2958,8 @@ impl Session {
             let lyrics_before = self.lyrics_wanted();
             let source_before = self.snapshot.source_app_id.clone();
             self.snapshot = snap;
+            self.reconcile_manual_source();
+            self.sync_settings_meta();
             self.needs_redraw = true;
             // 批次 2 实验采集源：当前媒体应用换了（AUMID 变）就重解析对应 PID，
             // 音频线程看到 PID 变化会重建进程环回；解析不到则自动回落当前设备。
@@ -2953,7 +2997,7 @@ impl Session {
             (Some(st), true) => Some((st, now_uptime_ms())),
             _ => None,
         };
-        let resolved = self.resolver.resolve_with_elog(&self.snapshot, tick, None, elog_pair);
+        let resolved = self.resolver.resolve_with_elog(&self.snapshot, tick, elog_pair);
 
         // 网易云不报 `EndTime`（恒 0）。总时长优先级：
         // 1. SMTC 非零值（`resolve_with_elog` 已保留）；
@@ -4039,13 +4083,11 @@ impl Session {
         self.elog_song_id_verdict().and_then(Result::ok)
     }
 
-    /// 进度条此刻该显示成什么样（AC-3.6 + 用户裁决的方案 A）。
+    /// 进度条此刻该显示成什么样（用户裁决的方案 A）。
     ///
     /// # 为什么要单独一个方法
     ///
-    /// 判定要同时看「会话」「能力」「播放状态」「时长」四样，
-    /// 绘制、命中、拖动三处都必须用**同一个**结果，
-    /// 否则会出现「画出来了但点不到」或「没画却能拖」这类错位。
+    /// 判定同时看「会话」「播放状态」「时长」三样，绘制只使用这一个结果。
     fn progress_display(&self) -> meowody_core::ProgressDisplay {
         // 视频类应用（抖音 / B站）**没有进度条**（用户 2026-12-10 裁决）——
         // 它们的 SMTC 时间线五项全 0，画出来的环要么是「已播/5 分钟」的假比例，
@@ -4053,8 +4095,6 @@ impl Session {
         if self.is_video_app() {
             return video_progress_display();
         }
-        // 注意**不传 `can_seek`**：它对「画不画」没有发言权（见函数文档）。
-        // 可拖性在 `handle_input` 里另外与 `caps.can_seek` 做与运算。
         meowody_core::progress_display(
             self.snapshot.has_session,
             self.timeline.playing,
@@ -4085,18 +4125,12 @@ impl Session {
         )
     }
 
-    /// 处理鼠标事件（M5：点按钮、拖进度条）。
+    /// 处理鼠标事件（点击封面播放/暂停、悬停、右键菜单）。
     fn handle_input(&mut self) {
         let events = drain_events();
         if events.is_empty() {
             return;
         }
-        // AC-3.6：**不可拖**时不允许任何 seek（传给交互层，由它把 Progress
-        // 命中改判成 Background——不报错、不写日志、不置灰）。
-        //
-        // 注意这里传的是「可拖性」而不是「可见性」：降级态（ElapsedOnly）
-        // 会画一条已播时长条，但**没有总长所以拖了也无处可去**，必须继续不可拖。
-        let progress_draggable = self.progress_display().is_draggable() && self.snapshot.caps.can_seek;
         let mut action = UiAction::None;
         let mut right_up: Option<(i32, i32)> = None;
         // hover 变化必须触发重绘（UI 美化 P0-1）：否则底板会停在上一帧的
@@ -4111,14 +4145,14 @@ impl Session {
                 // capture 由 host 的 wndproc 在 LBUTTONDOWN/LBUTTONUP 里自动做
                 // （见 `meowody_win::host::host_wndproc`），会话层不再重复调用。
                 HostEvent::LeftDown(x, y) => {
-                    let a = self.interaction.pointer_down(&self.hitmap, x, y, progress_draggable);
+                    let a = self.interaction.pointer_down(&self.hitmap, x, y);
                     if self.interaction.pressed_cover() {
                         press_started = true;
                     }
                     a
                 }
-                HostEvent::MouseMove(x, y) => self.interaction.pointer_move(&self.hitmap, x, y, progress_draggable),
-                HostEvent::LeftUp(x, y) => self.interaction.pointer_up(&self.hitmap, x, y, progress_draggable),
+                HostEvent::MouseMove(x, y) => self.interaction.pointer_move(&self.hitmap, x, y),
+                HostEvent::LeftUp(x, y) => self.interaction.pointer_up(&self.hitmap, x, y),
                 HostEvent::MouseLeave => {
                     self.interaction.pointer_leave();
                     UiAction::None
@@ -4256,35 +4290,39 @@ impl Session {
 
     /// 执行一个界面动作：转成一次 SMTC 调用。
     ///
-    /// 所有调用都是**非阻塞**的（`meowody-media` 的 gate 有 500 ms 超时，
-    /// 超时返回 `None` 并沿用旧状态，见 AC-1.5）。
+    /// 路线 C：控制请求经看门线程送到 SMTC 子进程，有界等待（最多 1.5s）。
+    /// `Some(true)` = 已执行；`Some(false)` = 会话拒绝/目标过期；`None` = 无会话、
+    /// 子进程不可用或超时。后两种都不再静默——记本地 `warn!`，沿用旧快照。
     fn dispatch_action(&mut self, action: UiAction) {
-        match action {
-            UiAction::Previous => {
-                if let Some(worker) = &self.worker
-                    && let Some(ok) = worker.previous()
-                {
-                    tracing::info!("上一首：{ok}");
-                    self.needs_redraw = true;
-                }
+        let (label, result) = match action {
+            UiAction::Previous => ("previous", self.worker.as_ref().and_then(SessionWorker::previous)),
+            UiAction::TogglePlayPause => ("toggle", self.worker.as_ref().and_then(SessionWorker::toggle)),
+            UiAction::Next => ("next", self.worker.as_ref().and_then(SessionWorker::next)),
+            UiAction::None => return,
+        };
+        match result {
+            Some(true) => {
+                tracing::info!(action = label, "SMTC 控制成功");
+                self.needs_redraw = true;
             }
-            UiAction::TogglePlayPause => {
-                if let Some(worker) = &self.worker
-                    && let Some(ok) = worker.toggle()
-                {
-                    tracing::info!("播放/暂停：{ok}");
-                    self.needs_redraw = true;
-                }
+            Some(false) => {
+                tracing::warn!(
+                    event = "MOW-MEDIA-104",
+                    error_code = "MOW-MEDIA-104",
+                    action = label,
+                    result = "control_rejected",
+                    "SMTC 控制被拒绝或目标已过期"
+                );
             }
-            UiAction::Next => {
-                if let Some(worker) = &self.worker
-                    && let Some(ok) = worker.next()
-                {
-                    tracing::info!("下一首：{ok}");
-                    self.needs_redraw = true;
-                }
+            None => {
+                tracing::warn!(
+                    event = "MOW-MEDIA-104",
+                    error_code = "MOW-MEDIA-104",
+                    action = label,
+                    result = "control_failed",
+                    "SMTC 控制失败（无会话、工作进程不可用或超时）"
+                );
             }
-            UiAction::None => {}
         }
     }
 
@@ -4933,9 +4971,8 @@ impl Session {
             self.timeline.duration.subsec_millis(),
         ));
         out.push_str(&format!(
-            "  判定输入：has_session={} can_seek={} playing={} has_duration={}\r\n",
+            "  判定输入：has_session={} playing={} has_duration={}\r\n",
             self.snapshot.has_session,
-            self.snapshot.caps.can_seek,
             self.timeline.playing,
             self.timeline.has_duration(),
         ));
@@ -5005,6 +5042,11 @@ impl Session {
             "会话：{} / {} / {:?}\r\n",
             self.snapshot.title, self.snapshot.artist, self.snapshot.state
         ));
+        let worker_health = self.worker.as_ref().map(SessionWorker::health).unwrap_or_default();
+        out.push_str(&smtc_worker_diagnostics_line(&worker_health));
+        out.push_str("\r\n");
+        out.push_str(&monotonic_clock_diagnostics_line(clock::is_fallback()));
+        out.push_str("\r\n");
         // A-6 外观可调项：新增行，不改上面任何已有行的格式
         // （A-6：AC-NF5.1 按原样字符串核对，加字段不许改已有行）。
         {
@@ -5514,6 +5556,29 @@ fn lyrics_wanted_for(has_session: bool, aumid: &str) -> bool {
 /// 所以一律 `Hidden`，不接受时间线参数。
 fn video_progress_display() -> meowody_core::ProgressDisplay {
     meowody_core::ProgressDisplay::Hidden
+}
+
+/// 诊断页 SMTC worker 行（纯函数，便于单测；不含路径等隐私信息）。
+fn smtc_worker_diagnostics_line(health: &WorkerHealth) -> String {
+    format!(
+        "SMTC worker: alive={} pid={} epoch={} restarts={} failures={} circuit={} last_error={}",
+        health.alive,
+        health.pid.map(|pid| pid.to_string()).unwrap_or_else(|| "<无>".into()),
+        health.epoch,
+        health.restarts,
+        health.consecutive_failures,
+        health.circuit_open,
+        health.last_error.as_deref().unwrap_or("<无>"),
+    )
+}
+
+/// 诊断页单调时钟行：明确显示当前使用 QueryUnbiasedInterruptTime 还是 Instant 退路。
+fn monotonic_clock_diagnostics_line(fallback: bool) -> String {
+    if fallback {
+        "单调时钟: Instant fallback（fallback=true）".to_owned()
+    } else {
+        "单调时钟: QueryUnbiasedInterruptTime（fallback=false）".to_owned()
+    }
 }
 
 /// 由任务栏几何计算完整布局与落位。
@@ -9905,6 +9970,7 @@ fn ui_meta_for(
         hotkey_status: hotkey_status_text(hotkeys_enabled, hotkeys_registered, hotkeys_total),
         hotkeys_registered: hotkeys_registered.min(255) as u8,
         hotkeys_total: hotkeys_total.min(255) as u8,
+        ..Default::default()
     }
 }
 
@@ -9938,7 +10004,7 @@ fn run_tray_menu_action(
     }
 }
 
-/// 批次 11：玻璃托盘菜单 6 个动作 → 既有 `TrayAction`（复用 `handle_tray_action` 原语义，不另写一套）。
+/// 批次 11 / S6：玻璃托盘菜单 5 个动作 → 既有 `TrayAction`（复用 `handle_tray_action` 原语义，不另写一套）。
 ///
 /// 不映射到 `Previous` / `Next` / `OpenTrayMenu`：托盘不新增播放控制，
 /// 也不会在选中动作里二次递归弹菜单。
@@ -9947,7 +10013,6 @@ fn tray_action_from_menu(action: meowody_win::tray_menu::TrayMenuAction) -> Tray
     match action {
         T::ToggleVisible => TrayAction::ToggleVisible,
         T::OpenSettings => TrayAction::OpenSettings,
-        T::OpenAbout => TrayAction::OpenAbout,
         T::DumpDiagnostics => TrayAction::DumpDiagnostics,
         T::OpenLogFolder => TrayAction::OpenLogFolder,
         T::Quit => TrayAction::Quit,
@@ -9973,12 +10038,11 @@ mod batch11_tray_tests {
         let cases = [
             (T::ToggleVisible, TrayAction::ToggleVisible),
             (T::OpenSettings, TrayAction::OpenSettings),
-            (T::OpenAbout, TrayAction::OpenAbout),
             (T::DumpDiagnostics, TrayAction::DumpDiagnostics),
             (T::OpenLogFolder, TrayAction::OpenLogFolder),
             (T::Quit, TrayAction::Quit),
         ];
-        assert_eq!(cases.len(), 6);
+        assert_eq!(cases.len(), 5);
         for (input, want) in cases {
             let got = tray_action_from_menu(input);
             assert_eq!(got, want, "{input:?} 映射错误");
@@ -10021,14 +10085,8 @@ mod batch11_tray_tests {
             _ => None,
         };
 
-        // 另外 5 项：动作必须原样转发给 `handle_tray_action`，且不得登记退出请求。
-        for action in [
-            T::ToggleVisible,
-            T::OpenSettings,
-            T::OpenAbout,
-            T::DumpDiagnostics,
-            T::OpenLogFolder,
-        ] {
+        // 另外 4 项：动作必须原样转发给 `handle_tray_action`，且不得登记退出请求。
+        for action in [T::ToggleVisible, T::OpenSettings, T::DumpDiagnostics, T::OpenLogFolder] {
             let mut forwarded = None;
             run_tray_menu_action(action, |a| {
                 forwarded = Some(a);
@@ -10517,11 +10575,9 @@ mod tests {
         }
     }
 
-    /// 封面任何位置点击都必须**播放/暂停**，绝不能产生 seek。
+    /// 封面任何位置点击都必须**播放/暂停**。
     ///
-    /// 封面没有旋转、也没有进度环；单击整块封面就是播放/暂停键。`Interaction` 里
-    /// 还留着 `DragTracker`/`SeekVerification`（右键菜单的 seek 要复用它们），
-    /// 一旦 `pointer_move` 的拖动分支被误接回来，这条就会红。
+    /// 封面没有旋转、也没有进度环；单击整块封面就是播放/暂停键。
     #[test]
     fn cover_click_toggles_playback_and_never_seeks() {
         for edge in [
@@ -10552,9 +10608,9 @@ mod tests {
                 (cx + c.w / 4, cy),
             ];
             for (i, &(x, y)) in spots.iter().enumerate() {
-                let a = it.pointer_down(&map, x, y, true);
+                let a = it.pointer_down(&map, x, y);
                 assert_eq!(a, UiAction::None, "{edge:?} 封面点 {i} 按下不该立即产生动作");
-                let a = it.pointer_up(&map, x, y, true);
+                let a = it.pointer_up(&map, x, y);
                 assert_eq!(a, UiAction::TogglePlayPause, "{edge:?} 封面点 {i} 抬起应触发播放/暂停");
             }
         }
@@ -23122,5 +23178,72 @@ mod batch7_scene_tests {
             .expect("测试模块之前的源码");
         assert!(!prod.contains("start_scene_transition"));
         assert!(src.contains("self.transition_theme_to(target, Instant::now());"));
+    }
+}
+
+#[cfg(test)]
+mod route_c_media_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_has_smtc_worker_and_monotonic_clock_lines() {
+        let health = WorkerHealth {
+            alive: true,
+            pid: Some(4321),
+            epoch: 3,
+            restarts: 2,
+            consecutive_failures: 1,
+            failures_in_window: 2,
+            circuit_open: false,
+            last_error_code: Some("MOW-MEDIA-104"),
+            last_error: Some("worker_timeout".into()),
+            last_success_tick: Some(1234),
+        };
+        let worker = smtc_worker_diagnostics_line(&health);
+        assert!(worker.starts_with("SMTC worker: "), "{worker}");
+        assert!(worker.contains("alive=true"), "{worker}");
+        assert!(worker.contains("pid=4321"), "{worker}");
+        assert!(worker.contains("epoch=3"), "{worker}");
+        assert!(worker.contains("restarts=2"), "{worker}");
+        assert!(worker.contains("failures=1"), "{worker}");
+        assert!(worker.contains("circuit=false"), "{worker}");
+        assert!(worker.contains("last_error=worker_timeout"), "{worker}");
+
+        let healthy = smtc_worker_diagnostics_line(&WorkerHealth::default());
+        assert!(healthy.contains("alive=false"), "{healthy}");
+        assert!(healthy.contains("pid=<无>"), "{healthy}");
+        assert!(healthy.contains("last_error=<无>"), "{healthy}");
+
+        let clock_line = monotonic_clock_diagnostics_line(false);
+        assert!(clock_line.contains("QueryUnbiasedInterruptTime"), "{clock_line}");
+        assert!(clock_line.contains("fallback=false"), "{clock_line}");
+        let fallback_line = monotonic_clock_diagnostics_line(true);
+        assert!(fallback_line.contains("Instant fallback"), "{fallback_line}");
+        assert!(fallback_line.contains("fallback=true"), "{fallback_line}");
+    }
+
+    #[test]
+    fn diagnostics_text_wires_worker_health_and_clock_fallback() {
+        let src = include_str!("session.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        assert!(prod.contains("smtc_worker_diagnostics_line(&worker_health)"));
+        assert!(prod.contains("monotonic_clock_diagnostics_line(clock::is_fallback())"));
+        assert!(prod.contains("event = \"MOW-MEDIA-100\""));
+    }
+
+    #[test]
+    fn dispatch_action_logs_rejections_and_failures_instead_of_silence() {
+        let src = include_str!("session.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        let start = prod
+            .find("fn dispatch_action(&mut self, action: UiAction)")
+            .expect("dispatch_action");
+        let tail = &prod[start..];
+        let end = tail.find("\n    fn ").unwrap_or(tail.len());
+        let body = &tail[..end];
+        assert!(body.contains("Some(false) =>"), "必须显式处理被拒绝/过期");
+        assert!(body.contains("None =>"), "必须显式处理无会话/超时");
+        assert!(body.contains("control_rejected"), "拒绝分支必须记 warn");
+        assert!(body.contains("control_failed"), "失败分支必须记 warn");
     }
 }

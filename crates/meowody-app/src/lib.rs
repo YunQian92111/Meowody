@@ -15,12 +15,15 @@ pub mod logging;
 pub mod lyric_poster;
 // 歌词请求调度（FR-1 去抖 + 同曲重试退避）——纯状态机，供 session 与行为回归测试共用。
 pub mod lyrics_schedule;
+// 路线 C · S6：SMTC 多会话「播放来源」配置/菜单模型转换。
+pub mod media_sources;
 // 批次 6：无歌词结果的跨重启持久缓存（与 config.toml 同目录的 no-lyrics-cache.json）。
 pub mod no_lyrics_cache;
 // v2.1 B4 实验 E1：封面保亮度按压光（默认关，env 开关）。
 pub mod press_glow;
 pub mod recovery;
 pub mod session;
+pub mod smtc_worker_entry;
 pub mod spectrum_view;
 
 #[cfg(test)]

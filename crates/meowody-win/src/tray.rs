@@ -18,7 +18,7 @@
 //! - 左键单击托盘图标（Up）：切换媒体条显示 / 隐藏（`menu_on_left_click=false`，不弹菜单）。
 //! - 右键单击托盘图标（Up）：默认由会话层弹玻璃托盘菜单 `tray_menu`；`MEOWODY_GLASS_TRAY=0`
 //!   回退时调用 [`Tray::show_native_tray_menu`] 手动弹下面的原生 muda 菜单。
-//! - 原生 muda 回退菜单保留原 6 入口 + 3 条分隔线：`显示媒体条`（勾选）、`设置…`、`关于…`、
+//! - 原生 muda 回退菜单保留 5 入口 + 3 条分隔线：`显示媒体条`（勾选）、`设置…`、
 //!   `诊断信息…`、`打开日志文件夹`、`退出`；选中后经 `MenuIds` → `tray-menu-fwd` 线程 →
 //!   `try_recv()` 交给会话层 `handle_tray_action`，与玻璃菜单共用同一份动作语义
 //!   （「诊断信息…」自批次 11 起打开设置窗口并跳到「诊断」页）。
@@ -39,8 +39,6 @@ pub enum TrayAction {
     Next,
     /// 打开设置窗口（M9，AC-6.4/6.5 + AC-NF7.4）。
     OpenSettings,
-    /// 打开关于窗口（M9，AC-4.7）。
-    OpenAbout,
     /// 打开日志所在文件夹（M9，AC-NF5.1）。
     OpenLogFolder,
     /// 打印诊断信息。
@@ -155,7 +153,6 @@ struct MenuItems {
     menu: Menu,
     toggle: CheckMenuItem,
     settings: MenuItem,
-    about: MenuItem,
     diagnostics: MenuItem,
     log_folder: MenuItem,
     quit: MenuItem,
@@ -170,7 +167,6 @@ fn build_menu_items(visible_initially: bool) -> Result<MenuItems, TrayError> {
     let menu = Menu::new();
     let toggle = CheckMenuItem::new("显示媒体条", true, visible_initially, None);
     let settings = MenuItem::new("设置…", true, None);
-    let about = MenuItem::new("关于…", true, None);
     let diagnostics = MenuItem::new("诊断信息…", true, None);
     let log_folder = MenuItem::new("打开日志文件夹", true, None);
     let quit = MenuItem::new("退出", true, None);
@@ -178,7 +174,6 @@ fn build_menu_items(visible_initially: bool) -> Result<MenuItems, TrayError> {
         &toggle,
         &PredefinedMenuItem::separator(),
         &settings,
-        &about,
         &PredefinedMenuItem::separator(),
         &diagnostics,
         &log_folder,
@@ -190,7 +185,6 @@ fn build_menu_items(visible_initially: bool) -> Result<MenuItems, TrayError> {
         menu,
         toggle,
         settings,
-        about,
         diagnostics,
         log_folder,
         quit,
@@ -212,7 +206,6 @@ fn build_menu_items(visible_initially: bool) -> Result<MenuItems, TrayError> {
 struct MenuIds {
     toggle: muda::MenuId,
     settings: muda::MenuId,
-    about: muda::MenuId,
     diagnostics: muda::MenuId,
     log_folder: muda::MenuId,
     quit: muda::MenuId,
@@ -227,7 +220,6 @@ impl MenuIds {
         Self {
             toggle: tray.toggle.id().clone(),
             settings: tray.settings.id().clone(),
-            about: tray.about.id().clone(),
             diagnostics: tray.diagnostics.id().clone(),
             log_folder: tray.log_folder.id().clone(),
             quit: tray.quit.id().clone(),
@@ -254,8 +246,6 @@ impl MenuIds {
             Some(TrayAction::Quit)
         } else if id == &self.settings {
             Some(TrayAction::OpenSettings)
-        } else if id == &self.about {
-            Some(TrayAction::OpenAbout)
         } else if id == &self.diagnostics {
             Some(TrayAction::DumpDiagnostics)
         } else if id == &self.log_folder {
@@ -576,12 +566,12 @@ mod tests {
         let tray_ids: Vec<_> = tray.menu.items().iter().map(|i| i.id().clone()).collect();
         let host_ids: Vec<_> = host.menu.items().iter().map(|i| i.id().clone()).collect();
 
-        // 两套菜单项**数量不同**（托盘 9 项含分隔线、host 6 项含分隔线），
+        // 两套菜单项**数量不同**（托盘 8 项含分隔线、host 6 项含分隔线），
         // 这本身就排除了「同一批对象」的可能。
         assert_ne!(
             tray_ids.len(),
             host_ids.len(),
-            "两套菜单的项数应当不同（托盘有媒体条/关于/诊断/日志，host 没有）"
+            "两套菜单的项数应当不同（托盘有媒体条/诊断/日志，host 没有）"
         );
         // 更硬的判据：两组 id 完全不相交。
         for id in &host_ids {
@@ -641,11 +631,10 @@ mod tests {
         let host = build_host_menu_items().expect("建右键菜单");
         let ids = MenuIds::new(&tray, &host);
 
-        // 托盘 6 项（含 toggle）—— 全部要有动作
+        // 托盘 5 项（含 toggle）—— 全部要有动作
         for (id, want) in [
             (&ids.toggle, "ToggleVisible"),
             (&ids.settings, "OpenSettings"),
-            (&ids.about, "OpenAbout"),
             (&ids.diagnostics, "DumpDiagnostics"),
             (&ids.log_folder, "OpenLogFolder"),
             (&ids.quit, "Quit"),
@@ -669,8 +658,8 @@ mod tests {
     /// host 的「上一首 / 下一首」必须**独立于**托盘的同名概念。
     ///
     /// 托盘的「上一首」不存在，但 host 的必须有；反过来托盘的
-    /// 「显示媒体条 / 关于 / 诊断 / 日志」也不该被 host 触发。
-    /// 这条用「host 的 id 不映射到 ToggleVisible / OpenAbout 等」来钉。
+    /// 「显示媒体条 / 诊断 / 日志」也不该被 host 触发。
+    /// 这条用「host 的 id 不映射到 ToggleVisible 等」来钉。
     #[test]
     fn host_ids_do_not_leak_tray_only_actions() {
         let tray = build_menu_items(true).expect("建托盘菜单");
@@ -682,10 +671,7 @@ mod tests {
             assert!(
                 !matches!(
                     action,
-                    TrayAction::ToggleVisible
-                        | TrayAction::OpenAbout
-                        | TrayAction::DumpDiagnostics
-                        | TrayAction::OpenLogFolder
+                    TrayAction::ToggleVisible | TrayAction::DumpDiagnostics | TrayAction::OpenLogFolder
                 ),
                 "host 右键项不该触发托盘独有的动作：{action:?}"
             );
@@ -724,7 +710,6 @@ mod tests {
                 "显示媒体条",
                 "---",
                 "设置…",
-                "关于…",
                 "---",
                 "诊断信息…",
                 "打开日志文件夹",
@@ -817,7 +802,7 @@ mod tests {
         }
     }
 
-    /// 原生回退菜单与玻璃托盘菜单的 6 个入口文案、顺序必须完全一致（只是分组分隔线数量不同）。
+    /// 原生回退菜单与玻璃托盘菜单的 5 个入口文案、顺序必须完全一致（只是分组分隔线数量不同）。
     #[test]
     fn batch11_native_fallback_labels_match_glass_tray_labels() {
         let items = build_menu_items(true).expect("建托盘菜单");
@@ -832,7 +817,7 @@ mod tests {
             })
             .collect();
         let glass: Vec<&str> = crate::tray_menu::TRAY_ACTIONS.iter().map(|a| a.label()).collect();
-        assert_eq!(labels.len(), 6);
+        assert_eq!(labels.len(), 5);
         assert_eq!(labels, glass);
         assert!(items.toggle.is_checked(), "初值 visible=true 时原生勾选也应为 true");
     }

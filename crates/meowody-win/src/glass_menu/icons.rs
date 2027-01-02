@@ -31,8 +31,6 @@ pub(crate) enum Icon {
     EyeOff,
     Power,
     Note,
-    /// 批次 11：托盘菜单「关于…」。
-    Info,
     /// 批次 11：托盘菜单「诊断信息…」。
     Activity,
     /// 批次 11：托盘菜单「打开日志文件夹」。
@@ -195,31 +193,11 @@ const ICONS_NOTE: &[PathDef] = &[
         fill: false,
     },
 ];
-const INFO_CIRCLE: &str = "M12 3.3a8.7 8.7 0 1 1 0 17.4a8.7 8.7 0 1 1 0-17.4Z";
-const INFO_STEM: &str = "M12 11.1v5.2";
-const INFO_DOT: &str = "M12 7.6v0.01";
 const ACTIVITY_LINE: &str = "M2.8 12.5h4.2l2.3-6 4.2 11.6 2.5-5.6h5.2";
 const FOLDER_BODY: &str = "M3.4 7.5a2 2 0 0 1 2-2h3.5l2.1 2.3h7.6a2 2 0 0 1 2 2v7.2a2 2 0 0 1-2 2H5.4a2 2 0 0 1-2-2Z";
 const FOLDER_FLAP: &str = "M3.6 10.6h16.8";
 const CHECK_MARK: &str = "m5.2 12.7 4.5 4.6L18.9 7.4";
 
-const ICONS_INFO: &[PathDef] = &[
-    PathDef {
-        d: INFO_CIRCLE,
-        stroke: STROKE,
-        fill: false,
-    },
-    PathDef {
-        d: INFO_STEM,
-        stroke: STROKE,
-        fill: false,
-    },
-    PathDef {
-        d: INFO_DOT,
-        stroke: 2.4,
-        fill: false,
-    },
-];
 const ICONS_ACTIVITY: &[PathDef] = &[PathDef {
     d: ACTIVITY_LINE,
     stroke: STROKE,
@@ -253,7 +231,6 @@ pub(crate) fn paths(icon: Icon) -> &'static [PathDef] {
         Icon::EyeOff => ICONS_EYE_OFF,
         Icon::Power => ICONS_POWER,
         Icon::Note => ICONS_NOTE,
-        Icon::Info => ICONS_INFO,
         Icon::Activity => ICONS_ACTIVITY,
         Icon::Folder => ICONS_FOLDER,
         Icon::Check => ICONS_CHECK,
@@ -826,7 +803,6 @@ mod tests {
             Icon::EyeOff,
             Icon::Power,
             Icon::Note,
-            Icon::Info,
             Icon::Activity,
             Icon::Folder,
             Icon::Check,

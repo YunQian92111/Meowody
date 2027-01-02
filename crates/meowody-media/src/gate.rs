@@ -55,8 +55,6 @@ pub enum Command {
     Previous(Reply<bool>),
     /// 下一首。
     Next(Reply<bool>),
-    /// seek 到指定位置。
-    Seek { position: Duration, reply: Reply<bool> },
     /// 让线程退出。
     Shutdown,
 }

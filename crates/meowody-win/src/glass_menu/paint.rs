@@ -1740,7 +1740,7 @@ pub(crate) fn render_tray_frame(s: &mut TrayPaintState) -> Vec<u32> {
 
     // 1) 行悬停 / 按下底色：v2.2 §5.1 圆角 8（危险行保留 danger_bg）。
     for (i, r) in layout.tray_rows.iter().enumerate() {
-        let is_danger = i == 5;
+        let is_danger = i == 4;
         let is_hover = active == Some(i);
         let is_press = pressed == Some(i);
         if is_hover || is_press {
@@ -1851,18 +1851,11 @@ pub(crate) fn render_tray_frame(s: &mut TrayPaintState) -> Vec<u32> {
         Some((pal.text_stroke, pal.text_stroke_a)),
     );
 
-    // 3) 六行：第 0 行「显示媒体条」只有选中的 16px accent_soft 勾，无方框/色块；
-    //    其余图标 16px、槽 18、标签 x=row.x+38；退出按托盘稿常态即危险色。
-    let row_icons = [
-        Icon::Check,
-        Icon::Settings,
-        Icon::Info,
-        Icon::Activity,
-        Icon::Folder,
-        Icon::Power,
-    ];
+    // 3) 五行：第 0 行「显示媒体条」只有选中的 16px accent_soft 勾，无方框/色块；
+    //    其余图标 16px、槽 18、标签 x=row.x+38；退出（末行）按托盘稿常态即危险色。
+    let row_icons = [Icon::Check, Icon::Settings, Icon::Activity, Icon::Folder, Icon::Power];
     for (i, row) in layout.tray_rows.iter().enumerate() {
-        let is_danger = i == 5;
+        let is_danger = i == 4;
         let icon_color = if is_danger { pal.danger } else { pal.icon };
         let text_color = if is_danger { pal.danger } else { pal.text };
         if i == 0 {
@@ -1908,7 +1901,7 @@ pub(crate) fn render_tray_frame(s: &mut TrayPaintState) -> Vec<u32> {
     // 4) 可见焦点环：v2.2 内环 2px、圆角 8。
     if ring_visible
         && let Some(f) = focus
-        && f < 6
+        && f < 5
     {
         let r = layout.tray_rows[f];
         stroke_rrect(&mut px, &layout, r, 8.0, pal.text_stroke, pal.text_stroke_a, 4.0);
@@ -2603,13 +2596,13 @@ mod tests {
         assert_eq!(changed_item_regions(&tk, &tbaseline, &tlayout, &trects), vec![4]);
     }
 
-    /// 托盘 6 行与 `TRAY_ACTIONS` 一一对应，第 0 行不能再被额外标签挤偏一位。
+    /// 托盘 5 行与 `TRAY_ACTIONS` 一一对应，第 0 行不能再被额外标签挤偏一位。
     #[test]
     fn v22_tray_row_labels_match_actions_in_order() {
-        let labels: Vec<&str> = (0..6).map(tray_row_label).collect();
+        let labels: Vec<&str> = (0..5).map(tray_row_label).collect();
         assert_eq!(
             labels,
-            vec!["显示媒体条", "设置…", "关于…", "诊断信息…", "打开日志文件夹", "退出"]
+            vec!["显示媒体条", "设置…", "诊断信息…", "打开日志文件夹", "退出"]
         );
     }
 

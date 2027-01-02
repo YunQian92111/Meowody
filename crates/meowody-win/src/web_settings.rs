@@ -104,9 +104,9 @@ use meowody_core::config::{
     BackgroundConfig, BackgroundMaterial, BackgroundStyle, ConversionMode, DiagnosticsConfig, HotkeysConfig,
     LYRIC_BOX_WIDTH_MAX_EPX, LYRIC_BOX_WIDTH_MIN_EPX, LYRIC_CUR_EPX_MAX, LYRIC_CUR_EPX_MIN, LyricAlignment,
     LyricColorPreset, LyricMotionDuration, LyricSpacingPreset, LyricsConfig, LyricsKaraokeConfig, LyricsLayoutConfig,
-    LyricsMotionConfig, LyricsSpacingConfig, LyricsTextConfig, MediaBarConfig, SPECTRUM_SENSITIVITY_MAX_PERCENT,
-    SPECTRUM_SENSITIVITY_MIN_PERCENT, SettingsBackdrop, SpectrumCaptureSource, SpectrumColorSource, SpectrumConfig,
-    SpectrumStyle, ThemeMode,
+    LyricsMotionConfig, LyricsSpacingConfig, LyricsTextConfig, MediaBarConfig, MediaSourcesConfig,
+    SPECTRUM_SENSITIVITY_MAX_PERCENT, SPECTRUM_SENSITIVITY_MIN_PERCENT, SettingsBackdrop, SourceSelectionMode,
+    SpectrumCaptureSource, SpectrumColorSource, SpectrumConfig, SpectrumStyle, ThemeMode,
 };
 use meowody_core::{dpi_or_base, px_from_epx};
 use webview2_com::Microsoft::Web::WebView2::Win32 as wv2;
@@ -822,14 +822,15 @@ struct WindowState {
     last_state_post: Option<Instant>,
 }
 
-/// 批次 11：允许宿主 `navigate_to` 跳转的 7 个页面 id。
-const SETTINGS_PAGES: [&str; 7] = [
+/// 批次 11：允许宿主 `navigate_to` 跳转的 8 个页面 id。
+const SETTINGS_PAGES: [&str; 8] = [
     "appearance",
     "layout",
     "spectrum",
     "lyrics",
     "background",
     "hotkeys",
+    "media_sources",
     "diagnostics",
 ];
 
@@ -1437,6 +1438,7 @@ fn page_reset_label(page: &str) -> Option<&'static str> {
         "lyrics" => Some("歌词"),
         "background" => Some("背景"),
         "hotkeys" => Some("快捷键"),
+        "media_sources" => Some("播放来源"),
         "diagnostics" => Some("诊断"),
         _ => None,
     }
@@ -1468,6 +1470,9 @@ fn apply_page_reset(config: &mut meowody_core::Config, page: &str) -> Option<boo
         }
         "hotkeys" => {
             reset_hotkeys_page(config);
+        }
+        "media_sources" => {
+            reset_media_sources_page(config);
         }
         "diagnostics" => {
             reset_diagnostics_page(config);
@@ -1837,6 +1842,11 @@ fn on_page_set(sender: &wv2::ICoreWebView2, value: &serde_json::Value, shared: &
         }
         key if key.starts_with("hotkeys_") => {
             if !apply_draft_set(sender, shared, meta, key, &raw_value, apply_hotkeys_set) {
+                return;
+            }
+        }
+        key if key.starts_with("media_sources_") => {
+            if !apply_draft_set(sender, shared, meta, key, &raw_value, apply_media_sources_set) {
                 return;
             }
         }
@@ -2236,6 +2246,19 @@ fn build_state_json_with_diagnostics(
             "background_style": config.background.style.effective().as_str(),
             // 批次 9：快捷键与诊断页。
             "hotkeys_enabled": config.hotkeys.enabled,
+            // S6：播放来源页（自动选择模式 / 偏好应用 / 白名单 / 持久化手选）。
+            "media_sources_selection": match &config.media_sources.selection {
+                SourceSelectionMode::Automatic => "automatic",
+                SourceSelectionMode::LatestSession => "latest",
+                SourceSelectionMode::PreferredApplication { .. } => "preferred",
+            },
+            "media_sources_preferred_source": match &config.media_sources.selection {
+                SourceSelectionMode::PreferredApplication { source_id } => source_id.as_str(),
+                _ => "",
+            },
+            "media_sources_whitelist_enabled": config.media_sources.whitelist_enabled,
+            "media_sources_allowed_sources": config.media_sources.allowed_sources,
+            "media_sources_manual_source": config.media_sources.manual_source.as_deref().unwrap_or(""),
             "diagnostics_enabled": config.diagnostics.enabled,
             "diagnostics_to_log": config.diagnostics.to_log,
     });
@@ -2244,6 +2267,23 @@ fn build_state_json_with_diagnostics(
             base.insert(key.clone(), value.clone());
         }
     }
+    let media_sources_meta = serde_json::json!({
+        "selected_key": ui_meta.media_sources.selected_key,
+        "manual": ui_meta.media_sources.manual,
+        "manual_source": ui_meta.media_sources.manual_source,
+        "waiting_manual": ui_meta.media_sources.waiting_manual,
+        "candidates": ui_meta.media_sources.candidates.iter().map(|candidate| serde_json::json!({
+            "key": candidate.key,
+            "source_id": candidate.source_id,
+            "source_app_id": candidate.source_app_id,
+            "title": candidate.title,
+            "artist": candidate.artist,
+            "playing": candidate.playing,
+            "recovering": candidate.recovering,
+            "allowed": candidate.allowed,
+            "selected": candidate.selected,
+        })).collect::<Vec<_>>(),
+    });
     let state = serde_json::json!({
         "type": "state",
         "reason": reason,
@@ -2269,6 +2309,7 @@ fn build_state_json_with_diagnostics(
             "hotkey_status": ui_meta.hotkey_status.as_str(),
             "hotkeys_registered": ui_meta.hotkeys_registered,
             "hotkeys_total": ui_meta.hotkeys_total,
+            "media_sources": media_sources_meta,
         },
         // v2.1 B3：单一生效真源（歌词/频谱/背景全部由 Rust 算真值）；previews 已整体删除。
         "effective": build_effective_json(config, theme_dark, ui_meta),
@@ -2731,6 +2772,106 @@ fn reset_diagnostics_page(config: &mut meowody_core::Config) -> bool {
     let before = config.diagnostics;
     config.diagnostics = DiagnosticsConfig::default();
     before != config.diagnostics
+}
+
+/// 单个播放来源标识的最大长度（归一化后）。
+const MEDIA_SOURCE_MAX_LEN: usize = 128;
+/// 白名单最多允许的来源条目数。
+const MEDIA_SOURCE_MAX_ENTRIES: usize = 128;
+
+/// 与媒体层一致的来源标识归一化：trim + ASCII 小写 + 去 `.exe` 后缀。
+fn normalize_media_source(value: &str) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    normalized
+        .strip_suffix(".exe")
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn checked_media_source(value: &str) -> Result<String, &'static str> {
+    let normalized = normalize_media_source(value);
+    if normalized.len() > MEDIA_SOURCE_MAX_LEN {
+        return Err("source_too_long");
+    }
+    Ok(normalized)
+}
+
+/// S6：WebView「播放来源」页的配置写入（校验后写配置副本，失败不改真实配置）。
+fn apply_media_sources_set(
+    config: &mut meowody_core::Config,
+    key: &str,
+    raw: &serde_json::Value,
+) -> Result<(), &'static str> {
+    match key {
+        "media_sources_selection" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            let sources = &mut config.media_sources;
+            sources.selection = match text {
+                "automatic" => SourceSelectionMode::Automatic,
+                "latest" => SourceSelectionMode::LatestSession,
+                "preferred" => {
+                    let existing = match &sources.selection {
+                        SourceSelectionMode::PreferredApplication { source_id } => checked_media_source(source_id)?,
+                        _ => String::new(),
+                    };
+                    SourceSelectionMode::PreferredApplication { source_id: existing }
+                }
+                _ => return Err("unknown_value"),
+            };
+            // 明确切换选择模式（即使点的是当前模式）都回到自动策略，清除手选。
+            sources.manual_source = None;
+        }
+        "media_sources_preferred_source" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            let normalized = checked_media_source(text)?;
+            if normalized.is_empty() {
+                if matches!(
+                    config.media_sources.selection,
+                    SourceSelectionMode::PreferredApplication { .. }
+                ) {
+                    config.media_sources.selection = SourceSelectionMode::Automatic;
+                    config.media_sources.manual_source = None;
+                }
+            } else {
+                config.media_sources.selection = SourceSelectionMode::PreferredApplication { source_id: normalized };
+                config.media_sources.manual_source = None;
+            }
+        }
+        "media_sources_whitelist_enabled" => {
+            config.media_sources.whitelist_enabled = json_to_bool(raw).ok_or("not_a_bool")?;
+        }
+        "media_sources_allowed_sources" => {
+            let entries = raw.as_array().ok_or("not_an_array")?;
+            if entries.len() > MEDIA_SOURCE_MAX_ENTRIES {
+                return Err("too_many_sources");
+            }
+            let mut normalized = Vec::new();
+            for entry in entries {
+                let text = entry.as_str().ok_or("not_a_string")?;
+                let source = checked_media_source(text)?;
+                if !source.is_empty() {
+                    normalized.push(source);
+                }
+            }
+            normalized.sort();
+            normalized.dedup();
+            config.media_sources.allowed_sources = normalized;
+        }
+        "media_sources_manual_source" => {
+            let text = raw.as_str().ok_or("not_a_string")?;
+            let normalized = checked_media_source(text)?;
+            config.media_sources.manual_source = (!normalized.is_empty()).then_some(normalized);
+        }
+        _ => return Err("unknown_key"),
+    }
+    Ok(())
+}
+
+fn reset_media_sources_page(config: &mut meowody_core::Config) -> bool {
+    let before = config.media_sources.clone();
+    config.media_sources = MediaSourcesConfig::default();
+    before != config.media_sources
 }
 
 fn parse_diagnostic_action(value: &serde_json::Value) -> Result<SettingsAction, &'static str> {
@@ -3945,7 +4086,7 @@ mod tests {
         for p in SETTINGS_PAGES {
             assert!(is_valid_settings_page(p));
         }
-        assert_eq!(SETTINGS_PAGES.len(), 7);
+        assert_eq!(SETTINGS_PAGES.len(), 8);
         assert!(is_valid_settings_page("diagnostics"));
         assert!(!is_valid_settings_page("unknown"));
         assert!(!is_valid_settings_page(""));
@@ -5334,6 +5475,7 @@ mod tests {
             hotkey_status: "5 / 5 已生效".into(),
             hotkeys_registered: 5,
             hotkeys_total: 5,
+            ..Default::default()
         };
         let text = build_state_json_with_diagnostics(
             &config,
@@ -7059,5 +7201,279 @@ mod tests {
             .find_map(|decls| css_prop(decls, "stroke-width"))
             .expect(".wc svg 缺少 stroke-width");
         assert_eq!(stroke, "1.5", "只改颜色，不擅自加粗图标");
+    }
+
+    #[test]
+    fn v27_media_sources_set_roundtrips_normalizes_and_rejects_without_mutation() {
+        let mut config = meowody_core::Config::default();
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_selection", &json!("latest")),
+            Ok(())
+        );
+        assert_eq!(config.media_sources.selection, SourceSelectionMode::LatestSession);
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_preferred_source", &json!("  Spotify.EXE ")),
+            Ok(())
+        );
+        assert_eq!(
+            config.media_sources.selection,
+            SourceSelectionMode::PreferredApplication {
+                source_id: "spotify".to_string()
+            }
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!(" CloudMusic.exe ")),
+            Ok(())
+        );
+        assert_eq!(config.media_sources.manual_source.as_deref(), Some("cloudmusic"));
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_whitelist_enabled", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(
+            apply_media_sources_set(
+                &mut config,
+                "media_sources_allowed_sources",
+                &json!(["Spotify.exe", "cloudmusic", "spotify", " ", "CloudMusic"])
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            config.media_sources.allowed_sources,
+            vec!["cloudmusic".to_string(), "spotify".to_string()]
+        );
+        // 明确切换选择模式会清除手选；从非 preferred 切回 preferred 时来源为空，需要重新指定。
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_selection", &json!("automatic")),
+            Ok(())
+        );
+        assert_eq!(config.media_sources.selection, SourceSelectionMode::Automatic);
+        assert_eq!(config.media_sources.manual_source, None);
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_selection", &json!("preferred")),
+            Ok(())
+        );
+        assert_eq!(
+            config.media_sources.selection,
+            SourceSelectionMode::PreferredApplication {
+                source_id: String::new()
+            }
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_preferred_source", &json!("spotify")),
+            Ok(())
+        );
+        assert_eq!(
+            config.media_sources.selection,
+            SourceSelectionMode::PreferredApplication {
+                source_id: "spotify".to_string()
+            }
+        );
+        // 非空手选保存归一化标识；清空优先应用会回到自动并清除手选。
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!("cloudmusic")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_preferred_source", &json!("")),
+            Ok(())
+        );
+        assert_eq!(config.media_sources.selection, SourceSelectionMode::Automatic);
+        assert_eq!(config.media_sources.manual_source, None);
+
+        let before = config.media_sources.clone();
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!(42)),
+            Err("not_a_string")
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_allowed_sources", &json!("spotify")),
+            Err("not_an_array")
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_allowed_sources", &json!([1])),
+            Err("not_a_string")
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_whitelist_enabled", &json!("yes")),
+            Err("not_a_bool")
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_selection", &json!("bogus")),
+            Err("unknown_value")
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_other", &json!(1)),
+            Err("unknown_key")
+        );
+        let too_long = "a".repeat(MEDIA_SOURCE_MAX_LEN + 1);
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!(too_long)),
+            Err("source_too_long")
+        );
+        let too_many = serde_json::Value::Array(vec![json!("spotify"); MEDIA_SOURCE_MAX_ENTRIES + 1]);
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_allowed_sources", &too_many),
+            Err("too_many_sources")
+        );
+        assert_eq!(config.media_sources, before);
+        // 清空手选只清除手选，不改选择模式与白名单。
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!("cloudmusic")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!("")),
+            Ok(())
+        );
+        assert_eq!(config.media_sources.manual_source, None);
+        assert_eq!(config.media_sources.selection, SourceSelectionMode::Automatic);
+        assert!(config.media_sources.whitelist_enabled);
+    }
+
+    #[test]
+    fn v27_media_sources_reset_restores_defaults() {
+        let mut config = meowody_core::Config::default();
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_preferred_source", &json!("spotify")),
+            Ok(())
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_whitelist_enabled", &json!(true)),
+            Ok(())
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_allowed_sources", &json!(["spotify"])),
+            Ok(())
+        );
+        assert_eq!(
+            apply_media_sources_set(&mut config, "media_sources_manual_source", &json!("cloudmusic")),
+            Ok(())
+        );
+        assert_eq!(page_reset_label("media_sources"), Some("播放来源"));
+        assert!(reset_media_sources_page(&mut config));
+        assert_eq!(config.media_sources, meowody_core::MediaSourcesConfig::default());
+        assert!(!reset_media_sources_page(&mut config));
+    }
+
+    #[test]
+    fn v27_media_sources_state_exposes_config_candidates_and_html_ui() {
+        let mut config = meowody_core::Config::default();
+        config.media_sources.selection = SourceSelectionMode::PreferredApplication {
+            source_id: "spotify".to_string(),
+        };
+        config.media_sources.whitelist_enabled = true;
+        config.media_sources.allowed_sources = vec!["spotify".to_string()];
+        config.media_sources.manual_source = Some("cloudmusic".to_string());
+        let meta_json = Meta {
+            hwnd: 0,
+            created: Instant::now(),
+            runtime_version: "test".to_string(),
+            debug_port: None,
+            theme_dark: false,
+        };
+        let ui_meta = crate::settings::SettingsUiMeta {
+            media_sources: crate::settings::MediaSourcesUiMeta {
+                candidates: vec![crate::settings::SourceUiCandidate {
+                    key: "key-1".to_string(),
+                    source_id: "cloudmusic".to_string(),
+                    source_app_id: "cloudmusic.exe".to_string(),
+                    title: "Song \"A\"".to_string(),
+                    artist: "Artist".to_string(),
+                    playing: true,
+                    recovering: false,
+                    allowed: false,
+                    selected: false,
+                }],
+                selected_key: None,
+                manual: true,
+                manual_source: Some("cloudmusic".to_string()),
+                waiting_manual: true,
+            },
+            ..Default::default()
+        };
+        let text = build_state_json_with_diagnostics(
+            &config,
+            &meta_json,
+            false,
+            false,
+            &SaveState::Saved,
+            "ready",
+            "",
+            Path::new(r"C:\Users\Tester\AppData\Local\Meowody\logs"),
+            &undo_state_json(None, None, 0),
+            &ui_meta,
+        );
+        let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(value["config"]["media_sources_selection"], "preferred");
+        assert_eq!(value["config"]["media_sources_preferred_source"], "spotify");
+        assert_eq!(value["config"]["media_sources_whitelist_enabled"], true);
+        assert_eq!(value["config"]["media_sources_allowed_sources"][0], "spotify");
+        assert_eq!(value["config"]["media_sources_manual_source"], "cloudmusic");
+        let sources = &value["meta"]["media_sources"];
+        assert_eq!(sources["selected_key"], serde_json::Value::Null);
+        assert_eq!(sources["manual"], true);
+        assert_eq!(sources["manual_source"], "cloudmusic");
+        assert_eq!(sources["waiting_manual"], true);
+        let candidate = &sources["candidates"][0];
+        assert_eq!(candidate["key"], "key-1");
+        assert_eq!(candidate["source_id"], "cloudmusic");
+        assert_eq!(candidate["source_app_id"], "cloudmusic.exe");
+        assert_eq!(candidate["title"], "Song \"A\"");
+        assert_eq!(candidate["artist"], "Artist");
+        assert_eq!(candidate["playing"], true);
+        assert_eq!(candidate["recovering"], false);
+        assert_eq!(candidate["allowed"], false);
+        assert_eq!(candidate["selected"], false);
+
+        for needle in [
+            r#"data-page="media_sources""#,
+            r#"id="source-preferred-button""#,
+            r#"id="source-preferred-menu""#,
+            r#"id="source-manual-button""#,
+            r#"id="source-manual-menu""#,
+            r#"id="source-whitelist-enabled""#,
+            r#"id="source-whitelist-list""#,
+            r#"id="source-candidates-list""#,
+            "data-source-whitelist",
+            "applyMediaSources",
+            "media_sources_manual_source",
+            "renderSourceCandidates",
+            "renderSourceMenus",
+            "renderSourceWhitelist",
+            "wireSourceMenu",
+        ] {
+            assert!(
+                WEB_SETTINGS_HTML.contains(needle),
+                "设置页 HTML 缺少播放来源契约：{needle}"
+            );
+        }
+        for absent in [
+            r#"id="source-preferred-input""#,
+            r#"id="source-manual-input""#,
+            r#"id="source-whitelist-input""#,
+            r#"id="source-preferred-apply""#,
+            r#"id="source-manual-apply""#,
+            r#"id="source-whitelist-apply""#,
+            r#"id="source-mode-description""#,
+            "当前策略说明",
+            "data-source-action",
+        ] {
+            assert!(
+                !WEB_SETTINGS_HTML.contains(absent),
+                "设置页仍包含已删除的播放来源控件：{absent}"
+            );
+        }
+        let start = WEB_SETTINGS_HTML
+            .find(r#"<section class="page" data-page="media_sources""#)
+            .expect("播放来源页存在");
+        let end = WEB_SETTINGS_HTML[start..]
+            .find("<!-- ================= 诊断")
+            .expect("播放来源页后接诊断页")
+            + start;
+        let section = &WEB_SETTINGS_HTML[start..end];
+        for absent in ["<textarea", r#"class="desc""#, r#"class="footnote""#, "当前策略说明"] {
+            assert!(!section.contains(absent), "播放来源页仍包含输入或说明小字：{absent}");
+        }
     }
 }

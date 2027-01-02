@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.6.2"
+version = "2.7.0"
 edition = "2024"
 rust-version = "1.92"      # 由 tray-icon/muda 决定，不要降
 license = "GPL-3.0-only"
@@ -33,13 +33,13 @@ repository = "https://github.com/YunQian92111/Meowody"
 # `wildcards = "deny"` 会判为通配依赖（M0 实测：allow-wildcard-paths 对
 # `{ workspace = true }` 继承的 path 依赖不生效）。带 version 后既是 path 依赖、
 # 又有精确版本区间，规则与发布用的约定一致。
-meowody-core = { version = "2.6.2", path = "crates/meowody-core" }
-meowody-win = { version = "2.6.2", path = "crates/meowody-win" }
-meowody-render = { version = "2.6.2", path = "crates/meowody-render" }
-meowody-media = { version = "2.6.2", path = "crates/meowody-media" }
-meowody-audio = { version = "2.6.2", path = "crates/meowody-audio" }
-meowody-lyrics = { version = "2.6.2", path = "crates/meowody-lyrics" }
-meowody-app = { version = "2.6.2", path = "crates/meowody-app" }
+meowody-core = { version = "2.7.0", path = "crates/meowody-core" }
+meowody-win = { version = "2.7.0", path = "crates/meowody-win" }
+meowody-render = { version = "2.7.0", path = "crates/meowody-render" }
+meowody-media = { version = "2.7.0", path = "crates/meowody-media" }
+meowody-audio = { version = "2.7.0", path = "crates/meowody-audio" }
+meowody-lyrics = { version = "2.7.0", path = "crates/meowody-lyrics" }
+meowody-app = { version = "2.7.0", path = "crates/meowody-app" }
 
 # ---- M2 引入（渲染 + 呈现）----
 # wgpu 只开 dx12 后端：本产品只跑 Windows，关掉 vulkan/gles/metal/webgpu 可显著缩短
@@ -184,6 +184,14 @@ windows = { version = "0.62.2", features = [
     "UI_Composition_Desktop",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
+    # 路线 C：SMTC 子进程隔离的命名管道、JobObject、登录 SID 安全描述符与重叠 I/O。
+    # ConnectNamedPipe/OVERLAPPED 需要 Win32_System_IO；CreateFileW/ReadFile/WriteFile
+    # 需要 Win32_Storage_FileSystem。
+    "Win32_System_Pipes",
+    "Win32_System_JobObjects",
+    "Win32_System_IO",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
 ] }
 # v2.4.0 真透明：Compositor 的 Visual::SetSize 等需要 windows_numerics::Vector2
 # （windows 0.62 的 Foundation::Numerics 模块不重导出 Vector2，直接依赖同版本 0.3.1）。

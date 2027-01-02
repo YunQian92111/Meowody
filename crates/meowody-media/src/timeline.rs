@@ -10,9 +10,6 @@
 //! | `Windows.Media.Playback.MediaPlayer`（自建会话） | 全部有效 | 有效 | **true** |
 //! | 网易云音乐 3.1.43 | **全部 0** | **0（1601 年，未初始化）** | **false** |
 //!
-//! 网易云这类播放器的 `TryChangePlaybackPositionAsync` 甚至**恒返回成功但内部不执行**
-//! （M5 决定性实验已证实），所以不能拿「调用是否返回 Ok」当能力判据。
-//!
 //! # 判据（与社区项目一致）
 //!
 //! `ChissaQAQ/TaskbarLyrics`（MIT）`Media/SmtcListener.cs:233-246`：
@@ -41,26 +38,6 @@ use crate::snapshot::{MediaSnapshot, PlaybackState};
 /// 1601 是 WinRT 的零值，2000 是社区项目用的阈值，两者之间没有真实含义，
 /// 取 2000 只是为了避免「1970 附近的时区偏移」被误判成有效。
 pub const MIN_VALID_YEAR: u16 = 2000;
-
-/// 提交 seek 之后，等播放器「自己承认」跳转的时间窗。
-///
-/// # 为什么需要（M5 真机实测）
-///
-/// `Windows.Media.Playback.MediaPlayer` 的 SMTC 时间线有个坑：
-/// `LastUpdatedTime` 在播放开始时被写一次真实年份（2026）之后**永不更新**，
-/// `Position` 恒为 0，即使 `PlaybackSession.Position` 证明播放器内部确实跳到了 2.2s。
-///
-/// 如果我们在 seek 之后继续按「raw 变了就重新同步」，就会把位置打回 `0 + age`，
-/// 实测偏差 **+1165ms**（AC-3.3 只允许 ±150ms）。所以 seek 之后必须：
-///
-/// - 窗口内：**只信自己的本地推进**（基准 = 目标位置）；
-/// - 窗口内观察到播放器上报值真的接近目标 → 确认，恢复正常同步；
-/// - 窗口结束仍没确认 → 认定这台播放器不回报 seek，继续本地推进（并且不再因为
-///   「raw 没变」而反复重置）。
-pub const SEEK_CONFIRM_WINDOW: Duration = Duration::from_millis(1000);
-
-/// 判定 seek 是否被播放器确认的容差（与 AC-3.3 的 ±150ms 一致）。
-pub const SEEK_CONFIRM_TOLERANCE: Duration = Duration::from_millis(150);
 
 /// 一次解析的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,8 +80,6 @@ pub struct TimelineResolver {
     last_identity: (String, String, Duration),
     /// 最近一次有效时间线的 (raw 位置, 上报时刻 tick)。
     last_raw: Option<(Duration, Duration)>,
-    /// seek 待确认状态：(目标位置, 提交时刻 tick)。窗口内只信本地推进。
-    pending_seek: Option<(Duration, Duration)>,
 }
 
 impl TimelineResolver {
@@ -119,7 +94,7 @@ impl TimelineResolver {
     /// 只看 `duration > 0` 是不够的：有些播放器会填时长但不填更新时刻（位置不可信）。
     ///
     /// 注意：这条判据**只说明播放器填过时间线**，不说明它此后还在更新（`MediaPlayer`
-    /// 就是填一次之后不动）。跟 seek 有关的信任问题由 [`SEEK_CONFIRM_WINDOW`] 处理。
+    /// 就是填一次之后不动）。
     pub fn is_timeline_valid(snapshot: &MediaSnapshot) -> bool {
         let year = snapshot.timeline.updated_year.unwrap_or(0);
         if year < MIN_VALID_YEAR {
@@ -131,13 +106,7 @@ impl TimelineResolver {
     /// 消费一份快照，返回可用于绘制的时间线。
     ///
     /// `tick`：当前单调 tick（来自 [`crate::clock::now`]）。
-    /// `seek_override`：刚提交过 seek 的目标位置；有值时立刻以它为基准（AC-3.3）。
-    pub fn resolve(
-        &mut self,
-        snapshot: &MediaSnapshot,
-        tick: Duration,
-        seek_override: Option<Duration>,
-    ) -> ResolvedTimeline {
+    pub fn resolve(&mut self, snapshot: &MediaSnapshot, tick: Duration) -> ResolvedTimeline {
         if !snapshot.has_session {
             self.reset();
             return ResolvedTimeline::EMPTY;
@@ -152,38 +121,10 @@ impl TimelineResolver {
         if identity != self.last_identity {
             self.tracker.reset();
             self.last_raw = None;
-            self.pending_seek = None;
             self.last_identity = identity;
         }
 
-        // 刚提交 seek：以目标为基准，并进入「待确认」窗口，不等播放器回报。
-        if let Some(target) = seek_override {
-            self.tracker.seek_to(target, tick, playing);
-            self.last_raw = Some((target, tick));
-            self.pending_seek = Some((target, tick));
-        } else if let Some((target, at)) = self.pending_seek {
-            // ---- seek 待确认窗口（见 SEEK_CONFIRM_WINDOW 的文档）----
-            let raw = snapshot.timeline.position;
-            // 精确跳转的播放器在 seek 后立刻上报 `raw == target`；若再要求
-            // `raw != last_raw`，确认分支永远进不去，只能等 1 秒超时（该分支失效）。
-            let confirmed = seek_confirmed(valid, raw, target);
-            if confirmed {
-                // 播放器真的跳到了目标位置：恢复正常同步。
-                self.tracker
-                    .observe_with_latency(raw, snapshot.timeline.update_age.unwrap_or_default(), tick, playing);
-                self.last_raw = Some((raw, tick));
-                self.pending_seek = None;
-            } else if tick.saturating_sub(at) >= SEEK_CONFIRM_WINDOW {
-                // 窗口结束仍未确认：这台播放器不回报 seek（MediaPlayer 就是），
-                // 去掉待确认状态，之后按「本地推进 + 观测值不变就不重置」继续。
-                self.pending_seek = None;
-                self.tracker.set_playing(tick, playing);
-                self.last_raw = Some((raw, tick));
-            } else {
-                // 窗口内：只信本地推进（基准已经是 target）。
-                self.tracker.set_playing(tick, playing);
-            }
-        } else if valid {
+        if valid {
             let raw = snapshot.timeline.position;
             let age = snapshot.timeline.update_age.unwrap_or_default();
             let changed = self.last_raw.map(|(r, _)| r != raw).unwrap_or(true);
@@ -213,8 +154,8 @@ impl TimelineResolver {
     ///
     /// # 为什么要单独一个入口而不是改 `resolve`
     ///
-    /// `resolve` 面对的是「SMTC 报了时间线」这条通用路径，它的 `SEEK_CONFIRM_WINDOW`
-    /// 等逻辑全是为「播放器上报值可能陈旧」设计的。elog 的位置是客户端自己写的
+    /// `resolve` 面对的是「SMTC 报了时间线」这条通用路径，它需要处理播放器上报值
+    /// 可能陈旧的情况。elog 的位置是客户端自己写的
     /// **权威事实**（实测 10 秒误差 7 ms），不需要任何猜测或确认窗口——
     /// 硬塞进 `resolve` 只会让两套判据互相干扰。
     ///
@@ -229,7 +170,6 @@ impl TimelineResolver {
         &mut self,
         snapshot: &MediaSnapshot,
         tick: Duration,
-        seek_override: Option<Duration>,
         elog: Option<(&crate::elog::ElogState, u64)>,
     ) -> ResolvedTimeline {
         if !snapshot.has_session {
@@ -237,7 +177,7 @@ impl TimelineResolver {
             return ResolvedTimeline::EMPTY;
         }
 
-        let fallback = |this: &mut Self| this.resolve(snapshot, tick, seek_override);
+        let fallback = |this: &mut Self| this.resolve(snapshot, tick);
 
         let Some((state, now_ms)) = elog else {
             return fallback(self);
@@ -278,12 +218,7 @@ impl TimelineResolver {
         } else {
             snapshot.timeline.duration
         };
-        // seek 刚提交时以目标为准（AC-3.3 的 500ms 保持窗口），
-        // elog 里那条 seek 事件可能要等客户端写盘才出现，不能干等。
-        let position = match seek_override {
-            Some(target) => target,
-            None => state.position_at(now_ms),
-        };
+        let position = state.position_at(now_ms);
         let position = if duration.is_zero() {
             position
         } else {
@@ -299,32 +234,11 @@ impl TimelineResolver {
         }
     }
 
-    /// 拖动/seek 提交后立刻对齐（AC-3.3：不等下一个快照）。
-    ///
-    /// 同时记下「待确认」状态：接下来 [`SEEK_CONFIRM_WINDOW`] 内只信本地推进。
-    /// 重复提交同一个目标（主循环每帧都会带着 override 调一次）**不会**把窗口重新计时，
-    /// 否则窗口会被无限延长，等于永远不信任播放器。
-    pub fn seek_to(&mut self, target: Duration, tick: Duration, playing: bool) {
-        self.tracker.seek_to(target, tick, playing);
-        self.last_raw = Some((target, tick));
-        let keep_at = match self.pending_seek {
-            Some((t0, at)) if t0 == target => at,
-            _ => tick,
-        };
-        self.pending_seek = Some((target, keep_at));
-    }
-
     /// 无会话时清空。
     pub fn reset(&mut self) {
         self.tracker.reset();
         self.last_raw = None;
-        self.pending_seek = None;
         self.last_identity = (String::new(), String::new(), Duration::ZERO);
-    }
-
-    /// 是否还在等播放器确认一次 seek（诊断/测试用）。
-    pub fn is_seek_pending(&self) -> bool {
-        self.pending_seek.is_some()
     }
 
     /// 当前推算位置（诊断用）。
@@ -333,15 +247,10 @@ impl TimelineResolver {
     }
 }
 
-/// seek 是否被播放器确认：只看有效时间线上报值是否落入 ±150ms 容差。
-fn seek_confirmed(valid: bool, raw: Duration, target: Duration) -> bool {
-    valid && raw.abs_diff(target) <= SEEK_CONFIRM_TOLERANCE
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{Capabilities, MediaSnapshot};
+    use crate::snapshot::MediaSnapshot;
 
     fn snapshot(
         title: &str,
@@ -359,15 +268,9 @@ mod tests {
             },
             title: title.to_string(),
             artist: "artist".to_string(),
-            caps: Capabilities {
-                can_seek: true,
-                ..Default::default()
-            },
             timeline: crate::snapshot::Timeline {
                 position: Duration::from_millis(position_ms),
                 duration: Duration::from_millis(duration_ms),
-                min_seek: Duration::ZERO,
-                max_seek: Duration::from_millis(duration_ms),
                 captured_at: None,
                 update_age: Some(Duration::ZERO),
                 updated_year,
@@ -416,7 +319,7 @@ mod tests {
     fn valid_timeline_extrapolates_between_updates() {
         let mut r = TimelineResolver::new();
         let s = snapshot("song", 10_000, 200_000, Some(2026), true);
-        let t0 = r.resolve(&s, ms(1_000), None);
+        let t0 = r.resolve(&s, ms(1_000));
         assert!(t0.has_timeline);
         assert_eq!(t0.position, ms(10_000));
         assert_eq!(t0.duration, ms(200_000));
@@ -429,12 +332,12 @@ mod tests {
     fn invalid_timeline_still_advances_locally() {
         let mut r = TimelineResolver::new();
         let s = snapshot("netease", 0, 0, Some(1601), true);
-        let t = r.resolve(&s, ms(0), None);
+        let t = r.resolve(&s, ms(0));
         assert!(!t.has_timeline);
         assert!(!t.has_duration(), "网易云没有时长，进度条本来就不该显示");
         // 反复观测同一份快照（20 Hz 轮询）时，本地位置继续走
         for tick in [50u64, 100, 500, 1_000, 5_000] {
-            r.resolve(&s, ms(tick), None);
+            r.resolve(&s, ms(tick));
             assert_eq!(r.position_at(ms(tick)), ms(tick), "tick={tick}");
         }
     }
@@ -444,60 +347,23 @@ mod tests {
     fn track_change_resets_position() {
         let mut r = TimelineResolver::new();
         let a = snapshot("A", 0, 200_000, Some(2026), true);
-        r.resolve(&a, ms(0), None);
+        r.resolve(&a, ms(0));
         assert_eq!(r.position_at(ms(30_000)), ms(30_000));
 
         // 切到 B：B 的原始位置是 5 秒
         let b = snapshot("B", 5_000, 180_000, Some(2026), true);
-        let rb = r.resolve(&b, ms(30_000), None);
+        let rb = r.resolve(&b, ms(30_000));
         assert_eq!(rb.position, ms(5_000), "切歌后必须以新歌位置为准");
         assert_eq!(r.position_at(ms(31_000)), ms(6_000));
-    }
-
-    /// AC-3.3：提交 seek 后立刻以目标为基准，不等播放器回报。
-    #[test]
-    fn seek_override_applies_immediately() {
-        let mut r = TimelineResolver::new();
-        let s = snapshot("song", 10_000, 200_000, Some(2026), true);
-        r.resolve(&s, ms(0), None);
-
-        let t = r.resolve(&s, ms(1_000), Some(ms(150_000)));
-        assert_eq!(t.position, ms(150_000), "seek 后必须立刻对齐到目标");
-        // 500ms 后（AC-3.3 的判定时刻）应落在 ±150ms 内
-        assert!(meowody_core::SeekVerification::new(ms(150_500)).is_satisfied(r.position_at(ms(1_500))));
-    }
-
-    /// P2-25：精确跳转的播放器上报 `raw == target` 时也必须**立即确认** seek，
-    /// 不能因 `raw` 没变化而走满 1 秒超时分支。
-    #[test]
-    fn exact_seek_report_is_confirmed_immediately() {
-        assert!(seek_confirmed(true, ms(30_000), ms(30_000)));
-        assert!(seek_confirmed(true, ms(30_100), ms(30_000)));
-        assert!(!seek_confirmed(true, ms(30_200), ms(30_000)));
-        assert!(!seek_confirmed(false, ms(30_000), ms(30_000)));
-
-        let mut r = TimelineResolver::new();
-        let s = snapshot("song", 30_000, 200_000, Some(2026), true);
-        r.resolve(&s, ms(0), None);
-        // 提交 seek 到 30s，下一帧播放器精确回报 30s（与 seek 前的 last_raw 相同）。
-        r.resolve(&s, ms(1_000), Some(ms(30_000)));
-        assert!(r.is_seek_pending());
-        let t = r.resolve(&s, ms(1_050), None);
-        assert!(!r.is_seek_pending(), "精确上报目标位置必须立刻确认");
-        assert!(
-            t.position.abs_diff(ms(30_000)) <= ms(100),
-            "确认后应停在目标附近：{:?}",
-            t.position
-        );
     }
 
     #[test]
     fn no_session_resets_everything() {
         let mut r = TimelineResolver::new();
         let s = snapshot("song", 10_000, 200_000, Some(2026), true);
-        r.resolve(&s, ms(0), None);
+        r.resolve(&s, ms(0));
         let empty = MediaSnapshot::empty();
-        let t = r.resolve(&empty, ms(1_000), None);
+        let t = r.resolve(&empty, ms(1_000));
         assert_eq!(t, ResolvedTimeline::EMPTY);
         assert_eq!(r.position_at(ms(2_000)), Duration::ZERO);
     }
@@ -507,16 +373,16 @@ mod tests {
     fn pause_freezes_then_resumes() {
         let mut r = TimelineResolver::new();
         let play = snapshot("song", 0, 200_000, Some(2026), true);
-        r.resolve(&play, ms(0), None);
+        r.resolve(&play, ms(0));
         assert_eq!(r.position_at(ms(10_000)), ms(10_000));
 
         let paused = snapshot("song", 0, 200_000, Some(2026), false);
-        let rp = r.resolve(&paused, ms(10_000), None);
+        let rp = r.resolve(&paused, ms(10_000));
         assert!(!rp.playing);
         assert_eq!(r.position_at(ms(60_000)), ms(10_000), "暂停 50 秒位置不动");
 
         let resumed = snapshot("song", 0, 200_000, Some(2026), true);
-        r.resolve(&resumed, ms(60_000), None);
+        r.resolve(&resumed, ms(60_000));
         assert_eq!(r.position_at(ms(60_000)), ms(10_000), "恢复瞬间不跳变");
         assert_eq!(r.position_at(ms(61_000)), ms(11_000));
     }
@@ -525,94 +391,8 @@ mod tests {
     fn fraction_matches_position_over_duration() {
         let s = snapshot("song", 30_000, 120_000, Some(2026), true);
         let mut r = TimelineResolver::new();
-        let t = r.resolve(&s, ms(0), None);
+        let t = r.resolve(&s, ms(0));
         assert!((t.fraction() - 0.25).abs() < 1e-6);
-    }
-
-    /// **回归**（M5 真机实测缺陷）：`MediaPlayer` 的 `Position` 恒 0、
-    /// `LastUpdatedTime` 只写一次，seek 之后如果继续按 `raw + age` 外推，
-    /// 进度条会跳回旧位置（实测 +1165ms）。修复后 seek 必须留在目标附近。
-    ///
-    /// 真机证据：`PlaybackSession.Position` 确实跳到 3.343s，而 SMTC `Position` 恒 0、
-    /// `LastUpdatedTime` 全程一个值。
-    #[test]
-    fn seek_survives_stale_timeline_like_mediaplayer() {
-        let mut r = TimelineResolver::new();
-        // MediaPlayer 式快照：年份真实（2026）、有 EndTime、Position 恒 0。
-        let mut s = snapshot("mediaplayer", 0, 5_572, Some(2026), true);
-        // 播放开始时 LastUpdatedTime 距今 0.2 秒。
-        s.timeline.update_age = Some(ms(200));
-
-        // 播放 2 秒：位置按 age 补偿后 ≈ 2s（age 也在长）
-        let t0 = r.resolve(&s, ms(0), None);
-        assert_eq!(t0.position, ms(200));
-        s.timeline.update_age = Some(ms(200) + ms(2_000));
-        let t1 = r.resolve(&s, ms(2_000), None);
-        assert_eq!(t1.position, ms(2_200), "自然播放时 age 补偿等于已播放时长");
-
-        // seek 到 3.343s 并保持 pending 窗口
-        let target = ms(3_343);
-        r.seek_to(target, ms(2_000), true);
-        let mut last = target;
-        // 接下来 3 秒：SMTC 的 Position 仍是 0、age 继续增长到 5.2s
-        for step in 1..=12u64 {
-            let tick = ms(2_000) + ms(step * 250);
-            s.timeline.update_age = Some(ms(200) + tick);
-            let out = r.resolve(&s, tick, None);
-            last = out.position;
-            let drift = out.position.abs_diff(target);
-            // 目标之后还要加上本地流逝的时间，只要求「不跳回 0 附近」
-            assert!(
-                out.position >= target,
-                "step {step}: seek 后位置 {:?} 不得小于目标 {:?}（旧实现会跳回 0+age）",
-                out.position,
-                target
-            );
-            assert!(drift < Duration::from_millis(4_000), "step {step}: 漂移 {drift:?} 过大");
-        }
-        println!("seek 后 3 秒最终位置 = {:?}（目标 {:?}）", last, target);
-        assert!(last >= target, "最终位置必须 ≥ 目标");
-    }
-
-    /// seek 之后如果播放器**真的**回报了接近目标的位置，必须确认并恢复正常同步。
-    #[test]
-    fn seek_is_confirmed_when_player_reports_target() {
-        let mut r = TimelineResolver::new();
-        // 一开始时间线有效但位置是 0
-        let mut s = snapshot("goodplayer", 0, 200_000, Some(2026), true);
-        r.resolve(&s, ms(0), None);
-        // seek 到 60s
-        let target = ms(60_000);
-        r.seek_to(target, ms(0), true);
-        assert!(r.is_seek_pending(), "提交 seek 后应进入待确认");
-        // 播放器在 200ms 后上报了 60.05s（在 ±150ms 内）
-        s.timeline.position = ms(60_050);
-        s.timeline.update_age = Some(ms(10));
-        let out = r.resolve(&s, ms(200), None);
-        assert!(!r.is_seek_pending(), "播放器回报接近目标后应退出待确认");
-        assert!(
-            out.position >= ms(59_900) && out.position <= ms(60_300),
-            "确认后位置应≈目标，实际 {:?}",
-            out.position
-        );
-    }
-
-    /// 待确认窗口内重复提交同一目标不能把窗口无限延长。
-    #[test]
-    fn repeated_same_seek_does_not_extend_window() {
-        let mut r = TimelineResolver::new();
-        let s = snapshot("p", 0, 200_000, Some(2026), true);
-        r.resolve(&s, ms(0), None);
-        let target = ms(60_000);
-        r.seek_to(target, ms(0), true);
-        // 主循环每帧都会带着同一个 override 调 seek_to；窗口起点不能被刷新
-        for step in 1..=8u64 {
-            r.seek_to(target, ms(step * 100), true);
-        }
-        // 到 1000ms 时应已过期
-        let out = r.resolve(&s, ms(1_000), None);
-        assert!(!r.is_seek_pending(), "窗口应已结束（起点未被刷新），实际仍 pending");
-        let _ = out;
     }
 
     // ---- elog 通道（网易云真实位置）----
@@ -639,7 +419,7 @@ mod tests {
         let elog = elog_playing(0, 1_000);
         // SMTC 的 tick 与本函数的 uptime 是两套时间，这里刻意让 tick 为一个无关值，
         // 证明位置**只**由 elog 决定。
-        let out = r.resolve_with_elog(&s, ms(999_999), None, Some((&elog, 11_000)));
+        let out = r.resolve_with_elog(&s, ms(999_999), Some((&elog, 11_000)));
         assert_eq!(
             out.position,
             Duration::from_secs(10),
@@ -657,7 +437,7 @@ mod tests {
 
         let mut r = TimelineResolver::new();
         let elog = elog_playing(0, 1_000);
-        let out = r.resolve_with_elog(&s, ms(0), None, Some((&elog, 11_000)));
+        let out = r.resolve_with_elog(&s, ms(0), Some((&elog, 11_000)));
         assert_eq!(out.position, Duration::ZERO, "非网易云会话不得使用 elog 的位置");
     }
 
@@ -668,10 +448,10 @@ mod tests {
         s.source_app_id = "cloudmusic.exe".into();
 
         let mut r = TimelineResolver::new();
-        let out_with = r.resolve_with_elog(&s, ms(0), None, None);
+        let out_with = r.resolve_with_elog(&s, ms(0), None);
 
         let mut r2 = TimelineResolver::new();
-        let out_plain = r2.resolve(&s, ms(0), None);
+        let out_plain = r2.resolve(&s, ms(0));
 
         assert_eq!(
             out_with.position, out_plain.position,
@@ -696,27 +476,11 @@ mod tests {
             last_seq: 1,
             ..Default::default()
         };
-        let a = r.resolve_with_elog(&s, ms(0), None, Some((&elog, 10_000)));
-        let b = r.resolve_with_elog(&s, ms(500), None, Some((&elog, 60_000)));
+        let a = r.resolve_with_elog(&s, ms(0), Some((&elog, 10_000)));
+        let b = r.resolve_with_elog(&s, ms(500), Some((&elog, 60_000)));
         assert_eq!(a.position, Duration::from_secs(42));
         assert_eq!(b.position, Duration::from_secs(42), "暂停期间位置不得推进");
         assert!(!a.playing);
-    }
-
-    /// 刚提交 seek 时以目标为准（AC-3.3 的 500ms 保持），不等 elog 写出事件。
-    #[test]
-    fn elog_honours_seek_override() {
-        let mut s = snapshot("歌", 0, 0, None, true);
-        s.source_app_id = "cloudmusic.exe".into();
-
-        let mut r = TimelineResolver::new();
-        let elog = elog_playing(0, 1_000);
-        let out = r.resolve_with_elog(&s, ms(0), Some(Duration::from_secs(120)), Some((&elog, 11_000)));
-        assert_eq!(
-            out.position,
-            Duration::from_secs(120),
-            "seek override 必须优先于 elog 的旧基准"
-        );
     }
 
     /// 位置不得超过总时长（有时长时）。
@@ -728,7 +492,7 @@ mod tests {
         let mut r = TimelineResolver::new();
         let elog = elog_playing(0, 1_000);
         // 跑了 200 秒，但总长只有 100 秒
-        let out = r.resolve_with_elog(&s, ms(0), None, Some((&elog, 201_000)));
+        let out = r.resolve_with_elog(&s, ms(0), Some((&elog, 201_000)));
         assert_eq!(out.position, Duration::from_secs(100), "必须被总时长夹住");
     }
 
@@ -740,7 +504,7 @@ mod tests {
         elog.track_meta_id = Some("1351520305".into());
         elog.track_duration_ms = 267_946;
         let mut r = TimelineResolver::new();
-        let out = r.resolve_with_elog(&s, ms(0), None, Some((&elog, 11_000)));
+        let out = r.resolve_with_elog(&s, ms(0), Some((&elog, 11_000)));
         assert_eq!(out.duration, ms(267_946));
         assert_eq!(out.position, Duration::from_secs(10));
         assert!(out.has_duration());
@@ -749,7 +513,7 @@ mod tests {
         // 元信息 id 与当前 songId 不同 ⇒ 不拿别的歌时长来填。
         elog.track_meta_id = Some("999".into());
         let mut r2 = TimelineResolver::new();
-        let out = r2.resolve_with_elog(&s, ms(0), None, Some((&elog, 11_000)));
+        let out = r2.resolve_with_elog(&s, ms(0), Some((&elog, 11_000)));
         assert_eq!(out.duration, Duration::ZERO);
     }
 
@@ -764,7 +528,7 @@ mod tests {
         elog.waiting_audio_start = true;
         elog.base_uptime_ms = 1_000;
         let mut r = TimelineResolver::new();
-        let out = r.resolve_with_elog(&s, ms(0), None, Some((&elog, 4_500)));
+        let out = r.resolve_with_elog(&s, ms(0), Some((&elog, 4_500)));
         assert_eq!(out.position, Duration::ZERO, "load 后在等真实出声时不得提前走表");
         assert!(out.playing);
     }

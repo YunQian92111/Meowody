@@ -11,13 +11,18 @@ use std::process::ExitCode;
 use meowody_app::session::Session;
 
 fn main() -> ExitCode {
+    // 路线 C：`--smtc-worker` 必须在 `--exit` 之前分发，且**不**初始化日志 / DPI /
+    // GUI / 托盘 / 单实例互斥体——它只连接父进程命名管道并独占 WinRT。
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = meowody_app::smtc_worker_entry::maybe_run_worker(&args) {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+
     // 批次 6：`meowody.exe --exit`（或 `--quit`）是安装 / 更新前让运行中实例优雅退出的
     // 命令行入口：只做「定位 → 送达 → 等退出」，不初始化日志 / DPI / GUI / 托盘 / 音频，
     // 也不碰单实例互斥体（那会把「请求退出」误当成一次正常启动，见 `exit_request` 模块文档）。
     // P2-25：用 `args_os()` 避免非 UTF-16 参数时 `std::env::args()` panic。
-    if meowody_win::exit_request::parse_command(std::env::args_os().skip(1))
-        == meowody_win::exit_request::CliCommand::Exit
-    {
+    if meowody_win::exit_request::parse_command(args.iter()) == meowody_win::exit_request::CliCommand::Exit {
         return exit_running_instance();
     }
 

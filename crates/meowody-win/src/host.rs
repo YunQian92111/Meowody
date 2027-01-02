@@ -197,7 +197,8 @@ unsafe extern "system" fn host_wndproc(
             WM_LBUTTONDOWN => {
                 let (x, y) = unpack_xy(lparam);
                 push_event(HostEvent::LeftDown(x, y));
-                // 按下即要求 capture：拖出窗口后仍能收到 move/up（进度条拖动必需）。
+                // 按下即要求 capture：在封面上按下后拖出窗口，松手仍能收到 up，
+                // 由交互状态机判定「按下与松手不在同一目标」而不触发播放/暂停。
                 let _ = SetCapture(hwnd);
             }
             WM_MOUSEMOVE => {

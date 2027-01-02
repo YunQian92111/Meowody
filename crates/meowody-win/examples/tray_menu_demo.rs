@@ -74,7 +74,6 @@ struct DemoState {
     last_action: String,
     toggle_count: u32,
     settings_opens: u32,
-    about_opens: u32,
     diag_opens: u32,
     log_opens: u32,
     pump_ticks: u64,
@@ -113,7 +112,6 @@ impl DemoState {
             last_action: "none".into(),
             toggle_count: 0,
             settings_opens: 0,
-            about_opens: 0,
             diag_opens: 0,
             log_opens: 0,
             pump_ticks: 0,
@@ -169,7 +167,6 @@ fn action_key(a: TrayMenuAction) -> &'static str {
     match a {
         TrayMenuAction::ToggleVisible => "toggle_visible",
         TrayMenuAction::OpenSettings => "open_settings",
-        TrayMenuAction::OpenAbout => "open_about",
         TrayMenuAction::DumpDiagnostics => "diagnostics",
         TrayMenuAction::OpenLogFolder => "open_log_folder",
         TrayMenuAction::Quit => "quit",
@@ -437,10 +434,6 @@ fn open_and_run(hwnd: HWND) {
                 TrayMenuAction::OpenSettings => {
                     st.settings_opens += 1;
                     println!("demo action=open_settings count={}", st.settings_opens);
-                }
-                TrayMenuAction::OpenAbout => {
-                    st.about_opens += 1;
-                    println!("demo action=open_about count={}", st.about_opens);
                 }
                 TrayMenuAction::DumpDiagnostics => {
                     st.diag_opens += 1;

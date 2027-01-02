@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! 批次 11：托盘玻璃菜单（「显示媒体条」勾选 + 原 6 入口 + 版本/状态头）。
 //!
-//! 视觉与 `glass_menu`（媒体条右键菜单）同一套配方：296×304 逻辑像素、16px 圆角、
+//! 视觉与 `glass_menu`（媒体条右键菜单）同一套配方：296×270 逻辑像素（5 行）、16px 圆角、
 //! 兄弟底板窗（v2.4：路线 A 合成底板 → B Accent → 实色；不可用 / 高对比 / 关闭透明效果时
 //! 自动实底；菜单只画薄染色层与内容）、悬停 / 按下 / 焦点环 / 危险色、220ms 打开与 100ms
 //! 关闭（减少动效时 100/80ms 纯 alpha；Instant 即时显隐）。
@@ -55,13 +55,12 @@ use crate::taskbar::Edge;
 // 公共 API
 // ===========================================================================
 
-/// 托盘菜单的 6 个动作（顺序即菜单顺序）。
+/// 托盘菜单的 5 个动作（顺序即菜单顺序）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
     /// 显示媒体条（勾选框切换显示/隐藏媒体条）。
     ToggleVisible,
     OpenSettings,
-    OpenAbout,
     /// 诊断信息…（由会话层打开设置窗口并跳到「诊断」页）。
     DumpDiagnostics,
     OpenLogFolder,
@@ -73,7 +72,6 @@ impl TrayMenuAction {
         match self {
             Self::ToggleVisible => "显示媒体条",
             Self::OpenSettings => "设置…",
-            Self::OpenAbout => "关于…",
             Self::DumpDiagnostics => "诊断信息…",
             Self::OpenLogFolder => "打开日志文件夹",
             Self::Quit => "退出",
@@ -81,10 +79,9 @@ impl TrayMenuAction {
     }
 }
 
-pub(crate) const TRAY_ACTIONS: [TrayMenuAction; 6] = [
+pub(crate) const TRAY_ACTIONS: [TrayMenuAction; 5] = [
     TrayMenuAction::ToggleVisible,
     TrayMenuAction::OpenSettings,
-    TrayMenuAction::OpenAbout,
     TrayMenuAction::DumpDiagnostics,
     TrayMenuAction::OpenLogFolder,
     TrayMenuAction::Quit,
@@ -94,7 +91,6 @@ fn action_key(a: TrayMenuAction) -> &'static str {
     match a {
         TrayMenuAction::ToggleVisible => "toggle_visible",
         TrayMenuAction::OpenSettings => "open_settings",
-        TrayMenuAction::OpenAbout => "open_about",
         TrayMenuAction::DumpDiagnostics => "diagnostics",
         TrayMenuAction::OpenLogFolder => "open_log_folder",
         TrayMenuAction::Quit => "quit",
@@ -359,7 +355,7 @@ pub(crate) fn place_tray_menu(
     (clamp_x(x), clamp_y(y))
 }
 
-/// 屏幕坐标 → 托盘菜单行下标（0..6）。v2.2 §7.6：6 个 34px 热区两两不相交，纯包含判断。
+/// 屏幕坐标 → 托盘菜单行下标（0..5）。v2.2 §7.6：5 个 34px 热区两两不相交，纯包含判断。
 fn tray_hit_item(layout: &Layout, win_x: i32, win_y: i32, sx: i32, sy: i32) -> Option<usize> {
     let s = layout.scale;
     let lx = (sx - win_x) as f32 / s - crate::glass_menu::OFF_X;
@@ -368,18 +364,18 @@ fn tray_hit_item(layout: &Layout, win_x: i32, win_y: i32, sx: i32, sy: i32) -> O
         return None;
     }
     layout
-        .hits
+        .tray_hits
         .iter()
         .position(|r| lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h)
 }
 
-/// ↑/↓ 在 6 个入口间循环移动（托盘菜单 6 项恒可用，无禁用项）。
+/// ↑/↓ 在 5 个入口间循环移动（托盘菜单 5 项恒可用，无禁用项）。
 fn move_tray_focus(focus: Option<usize>, dir: i32) -> Option<usize> {
     let n = TRAY_ACTIONS.len() as i32;
     let step = if dir >= 0 { 1 } else { -1 };
     match focus {
-        Some(f) if f < 6 => Some(((f as i32 + step).rem_euclid(n)) as usize),
-        _ => Some(if step > 0 { 0 } else { 5 }),
+        Some(f) if f < TRAY_ACTIONS.len() => Some(((f as i32 + step).rem_euclid(n)) as usize),
+        _ => Some(if step > 0 { 0 } else { TRAY_ACTIONS.len() - 1 }),
     }
 }
 
@@ -598,7 +594,7 @@ fn process_key(s: &mut Session, vk: u32) {
                 KEY_UP | KEY_TAB_BACK => move_tray_focus(s.ui.focus, -1),
                 KEY_DOWN | KEY_TAB => move_tray_focus(s.ui.focus, 1),
                 KEY_HOME => Some(0),
-                KEY_END => Some(5),
+                KEY_END => Some(TRAY_ACTIONS.len() - 1),
                 _ => unreachable!(),
             };
             s.ui.focus = next;
@@ -614,7 +610,7 @@ fn process_key(s: &mut Session, vk: u32) {
                 }
                 s.space_latched = true;
             }
-            let target = s.ui.focus.unwrap_or(0).min(5);
+            let target = s.ui.focus.unwrap_or(0).min(TRAY_ACTIONS.len() - 1);
             s.ui.last_input = ActiveInput::Keyboard;
             s.ui.hover = None;
             s.ui.focus_visible = true;
@@ -1436,10 +1432,10 @@ mod tests {
         let labels: Vec<&str> = TRAY_ACTIONS.iter().map(|a| a.label()).collect();
         assert_eq!(
             labels,
-            vec!["显示媒体条", "设置…", "关于…", "诊断信息…", "打开日志文件夹", "退出"],
-            "托盘保留原 6 入口与顺序，不新增播放控制"
+            vec!["显示媒体条", "设置…", "诊断信息…", "打开日志文件夹", "退出"],
+            "托盘只保留 5 个入口，不新增播放控制；关于与播放来源已移出托盘"
         );
-        assert_eq!(TRAY_ACTIONS.len(), 6);
+        assert_eq!(TRAY_ACTIONS.len(), 5);
     }
 
     #[test]
@@ -1451,8 +1447,8 @@ mod tests {
             right: 1848,
             bottom: 1080,
         };
-        let (x, y) = place_tray_menu(Some(icon), POINT::default(), 296, 304, &work, 8, 8, Some(Edge::Bottom));
-        assert!(y + 304 <= icon.top, "底部任务栏菜单必须在图标上方: y={y}");
+        let (x, y) = place_tray_menu(Some(icon), POINT::default(), 296, 338, &work, 8, 8, Some(Edge::Bottom));
+        assert!(y + 338 <= icon.top, "底部任务栏菜单必须在图标上方: y={y}");
         assert!(
             x >= work.left + 8 && x + 296 <= work.right - 8,
             "菜单必须完整落在工作区内: x={x}"
@@ -1470,14 +1466,14 @@ mod tests {
             Some(icon_left),
             POINT::default(),
             296,
-            304,
+            338,
             &work,
             8,
             8,
             Some(Edge::Bottom),
         );
         assert_eq!(x2, work.left + 8);
-        assert!(y2 + 304 <= icon_left.top);
+        assert!(y2 + 338 <= icon_left.top);
     }
 
     #[test]
@@ -1499,7 +1495,7 @@ mod tests {
             Some(icon_top),
             POINT::default(),
             296,
-            304,
+            338,
             &work_top,
             8,
             8,
@@ -1524,7 +1520,7 @@ mod tests {
             Some(icon_left),
             POINT::default(),
             296,
-            304,
+            338,
             &work_left,
             8,
             8,
@@ -1550,14 +1546,14 @@ mod tests {
             Some(icon_right),
             POINT::default(),
             296,
-            304,
+            338,
             &work_right,
             8,
             8,
             Some(Edge::Right),
         );
         assert_eq!(x_r + 296, icon_right.left - 8);
-        assert!((y_r + 152 - 514).abs() <= 1);
+        assert!((y_r + 169 - 514).abs() <= 1);
 
         // 次显示器负坐标工作区：全部坐标允许为负，仍完整夹紧在工作区内。
         let work_secondary = RECT {
@@ -1576,28 +1572,28 @@ mod tests {
             Some(icon_sec),
             POINT::default(),
             296,
-            304,
+            338,
             &work_secondary,
             8,
             8,
             Some(Edge::Bottom),
         );
         assert!(xs >= -1920 + 8 && xs + 296 <= -8);
-        assert!(ys + 304 <= icon_sec.top);
+        assert!(ys + 338 <= icon_sec.top);
     }
 
     #[test]
     fn batch11_place_fallback_cursor_and_tiny_work_area_never_panic() {
         let work = work_1920_bottom();
-        let (x, y) = place_tray_menu(None, POINT { x: 1900, y: 1020 }, 296, 304, &work, 8, 8, None);
-        assert!(x + 296 <= work.right - 8 && y + 304 <= work.bottom - 8);
+        let (x, y) = place_tray_menu(None, POINT { x: 1900, y: 1020 }, 296, 338, &work, 8, 8, None);
+        assert!(x + 296 <= work.right - 8 && y + 338 <= work.bottom - 8);
         let tiny = RECT {
             left: 0,
             top: 0,
             right: 200,
             bottom: 200,
         };
-        let (tx, ty) = place_tray_menu(None, POINT { x: 50, y: 50 }, 296, 304, &tiny, 8, 8, Some(Edge::Bottom));
+        let (tx, ty) = place_tray_menu(None, POINT { x: 50, y: 50 }, 296, 338, &tiny, 8, 8, Some(Edge::Bottom));
         assert_eq!((tx, ty), (8, 8));
     }
 
@@ -1630,22 +1626,22 @@ mod tests {
         // 高 DPI（144）下同样行矩形命中，证明 DPI 缩放一致。
         let l144 = Layout::compute_tray(144);
         assert_eq!(l144.menu_w, 444);
-        assert_eq!(l144.menu_h, 456);
-        assert!((l144.tray_rows[5].y - 264.0).abs() < 0.01, "逻辑行矩形不随 DPI 改变");
+        assert_eq!(l144.menu_h, 405);
+        assert!((l144.tray_rows[4].y - 230.0).abs() < 0.01, "逻辑行矩形不随 DPI 改变");
         let wx = 500 - l144.off_x;
         let wy = 600 - l144.off_y;
-        let r5 = l144.tray_rows[5];
-        let sx = wx + l144.off_x + (r5.x * 1.5) as i32 + 150;
-        let sy = wy + l144.off_y + ((r5.y + r5.h * 0.5) * 1.5) as i32;
-        assert_eq!(tray_hit_item(&l144, wx, wy, sx, sy), Some(5));
+        let r4 = l144.tray_rows[4];
+        let sx = wx + l144.off_x + (r4.x * 1.5) as i32 + 150;
+        let sy = wy + l144.off_y + ((r4.y + r4.h * 0.5) * 1.5) as i32;
+        assert_eq!(tray_hit_item(&l144, wx, wy, sx, sy), Some(4));
     }
 
     #[test]
     fn batch11_focus_wraps_six_items_and_never_selects_disabled() {
         assert_eq!(move_tray_focus(None, 1), Some(0));
-        assert_eq!(move_tray_focus(None, -1), Some(5));
-        assert_eq!(move_tray_focus(Some(5), 1), Some(0));
-        assert_eq!(move_tray_focus(Some(0), -1), Some(5));
+        assert_eq!(move_tray_focus(None, -1), Some(4));
+        assert_eq!(move_tray_focus(Some(4), 1), Some(0));
+        assert_eq!(move_tray_focus(Some(0), -1), Some(4));
         assert_eq!(move_tray_focus(Some(3), 1), Some(4));
     }
 
@@ -1754,18 +1750,18 @@ mod tests {
     fn batch11_danger_row_and_hover_and_focus_render_without_clipping() {
         let layout = Layout::compute_tray(96);
         assert_eq!(layout.win_w, 376);
-        assert_eq!(layout.win_h, 344);
+        assert_eq!(layout.win_h, 310);
         let (base_px, _) = render_with(TrayMenuModel::default(), Theme::Dark, None, None, false);
-        let (hover_px, _) = render_with(TrayMenuModel::default(), Theme::Dark, Some(5), None, false);
-        let r5 = layout.tray_rows[5];
+        let (hover_px, _) = render_with(TrayMenuModel::default(), Theme::Dark, Some(4), None, false);
+        let r6 = layout.tray_rows[4];
         // 退出悬停时行背景有危险底色（与静态底不同）。
         let (b_sig, _) = region_signature(
             &base_px,
             &layout,
             FRect {
-                x: r5.x,
-                y: r5.y,
-                w: r5.w,
+                x: r6.x,
+                y: r6.y,
+                w: r6.w,
                 h: 2.0,
             },
         );
@@ -1773,9 +1769,9 @@ mod tests {
             &hover_px,
             &layout,
             FRect {
-                x: r5.x,
-                y: r5.y,
-                w: r5.w,
+                x: r6.x,
+                y: r6.y,
+                w: r6.w,
                 h: 2.0,
             },
         );
@@ -1862,13 +1858,13 @@ mod tests {
         process_event(&mut s, ev(InputKind::KeyBackTab, 0, 0));
         assert_eq!(s.ui.focus, Some(0), "Shift+Tab 向上");
         process_event(&mut s, ev(InputKind::KeyBackTab, 0, 0));
-        assert_eq!(s.ui.focus, Some(5), "Shift+Tab 从首行循环到末行");
+        assert_eq!(s.ui.focus, Some(4), "Shift+Tab 从首行循环到末行");
         process_event(&mut s, ev(InputKind::Key(KEY_UP), 0, 0));
-        assert_eq!(s.ui.focus, Some(4), "↑ 向上");
+        assert_eq!(s.ui.focus, Some(3), "↑ 向上");
         // ← / → 既不切歌也不改变焦点、不关闭菜单（不新增播放控制）。
         process_event(&mut s, ev(InputKind::Key(KEY_LEFT), 0, 0));
         process_event(&mut s, ev(InputKind::Key(KEY_RIGHT), 0, 0));
-        assert_eq!(s.ui.focus, Some(4));
+        assert_eq!(s.ui.focus, Some(3));
         assert!(s.done.is_none());
         // Esc 关闭且不产生动作：v2.1 Reduced 档走 80ms 纯 alpha 淡出（无位移）。
         process_event(&mut s, ev(InputKind::Key(KEY_ESCAPE), 0, 0));
@@ -1914,9 +1910,9 @@ mod tests {
         assert_eq!(s4.done, Some(CloseReason::Item(0)));
 
         let mut s5 = headless_session(true);
-        s5.ui.focus = Some(5);
+        s5.ui.focus = Some(4);
         process_event(&mut s5, ev(InputKind::Key(KEY_RETURN), 0, 0));
-        assert_eq!(s5.done, Some(CloseReason::Item(5)));
+        assert_eq!(s5.done, Some(CloseReason::Item(4)));
 
         // 长按 Space 自动重复只执行一次（latch 直到 KeyUp）。
         let mut s6 = headless_session(true);
@@ -2000,26 +1996,26 @@ mod tests {
     #[test]
     fn v22_tray_home_end_space_latch_and_hit_rects_34px() {
         let layout = Layout::compute_tray(96);
-        for i in 0..6 {
-            assert_eq!(layout.hits[i], layout.tray_rows[i], "row {i} 的视觉矩形即热区");
-            assert_eq!(layout.hits[i].h, 34.0, "row {i} hit height");
-            for j in i + 1..6 {
-                let (a, b) = (layout.hits[i], layout.hits[j]);
+        for i in 0..5 {
+            assert_eq!(layout.tray_hits[i], layout.tray_rows[i], "row {i} 的视觉矩形即热区");
+            assert_eq!(layout.tray_hits[i].h, 34.0, "row {i} hit height");
+            for j in i + 1..5 {
+                let (a, b) = (layout.tray_hits[i], layout.tray_hits[j]);
                 assert!(!(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h));
             }
             let r = layout.tray_rows[i];
-            assert!((r.y + r.h * 0.5 - (layout.hits[i].y + 17.0)).abs() < 1e-6);
+            assert!((r.y + r.h * 0.5 - (layout.tray_hits[i].y + 17.0)).abs() < 1e-6);
         }
         assert_eq!(
             layout.tray_dividers.iter().map(|d| d.y).collect::<Vec<_>>(),
-            vec![48.0, 95.0, 176.0, 257.0]
+            vec![48.0, 95.0, 142.0, 223.0]
         );
         let mut s = headless_session(false);
         process_event(&mut s, ev(InputKind::Key(KEY_HOME), 0, 0));
         assert_eq!(s.ui.focus, Some(0));
         assert_eq!(s.ui.last_input, ActiveInput::Keyboard);
         process_event(&mut s, ev(InputKind::Key(KEY_END), 0, 0));
-        assert_eq!(s.ui.focus, Some(5));
+        assert_eq!(s.ui.focus, Some(4));
         // 长按 Space：第二次重复被 latch 吞掉；KeyUp 复位。
         let mut s2 = headless_session(false);
         s2.ui.focus = Some(2);
@@ -2036,7 +2032,7 @@ mod tests {
             left: 0,
             top: 0,
             right: 376,
-            bottom: 344,
+            bottom: 310,
         };
         s3.ui.last_input = ActiveInput::Keyboard;
         s3.ui.focus = Some(1);
@@ -2044,7 +2040,7 @@ mod tests {
         s3.last_mouse = POINT { x: 100, y: 100 };
         process_event(&mut s3, ev(InputKind::Move, 102, 100));
         assert_eq!(s3.ui.last_input, ActiveInput::Keyboard, "<4Epx 忽略");
-        let h2 = layout.hits[2];
+        let h2 = layout.tray_hits[2];
         let mx = (h2.x + h2.w * 0.5 + crate::glass_menu::OFF_X) as i32;
         let my = (h2.y + h2.h * 0.5 + crate::glass_menu::OFF_Y) as i32;
         process_event(&mut s3, ev(InputKind::Move, mx, my));

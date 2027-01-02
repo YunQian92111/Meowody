@@ -1760,6 +1760,26 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
   .row-side .diag-path { max-width: 260px; }
 }
 
+/* ================= v2.7：播放来源页 ================= */
+.source-select { max-width: 280px; }
+.source-select > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-menu { min-width: 220px; max-width: 380px; }
+.source-candidates { display: flex; flex-direction: column; }
+.source-candidate { display: flex; align-items: center; gap: 12px; padding: 11px 16px 12px; border-bottom: 1px solid var(--hairline); min-width: 0; }
+.source-candidate:last-child { border-bottom: 0; }
+.source-candidate-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.source-candidate-title { font-size: 13.5px; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-candidate-meta { font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
+.source-candidate-side { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 58%; }
+.source-badge { font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.source-badge--warn { color: var(--danger); }
+.source-status-pill.warn { color: var(--danger); }
+.source-status-pill.warn i { background: var(--danger); }
+.source-whitelist-list { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-top: 8px; }
+.source-whitelist-item { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text); cursor: pointer; user-select: none; -webkit-user-select: none; }
+.source-whitelist-item input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.source-empty { font-size: 12px; color: var(--text-2); line-height: 1.45; }
+
     /* ============================================================
    P4 搜索浮层 / 命中高亮 / 保存·错误·撤销·重置状态 最终外观
    依据 DESIGN_DETAILED.md §5.13 / §5.14 / §5.16 / §3.8 / §8(P4) 与设计稿：
@@ -2046,6 +2066,7 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
       <div class="nav-caption">应用</div>
       <nav class="nav-list nav-group" aria-label="应用">
         <button class="nav-item" type="button" data-page="hotkeys" data-keywords="快捷键 热键 组合键 播放 暂停 切歌 上一首 下一首 显示 隐藏"><svg class="icon" aria-hidden="true"><use href="#ic-keys"/></svg><span>快捷键</span></button>
+        <button class="nav-item" type="button" data-page="media_sources" data-keywords="播放来源 媒体来源 来源 自动 最近 偏好 白名单 过滤 手选 选源 smtc 应用"><svg class="icon" aria-hidden="true"><use href="#ic-bar"/></svg><span>播放来源</span></button>
         <button class="nav-item" type="button" data-page="diagnostics" data-keywords="诊断 日志 导出 版本 关于 状态 运行"><svg class="icon" aria-hidden="true"><use href="#ic-pulse"/></svg><span>诊断</span></button>
       </nav>
 
@@ -2645,6 +2666,110 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
         </div>
       </section>
 
+      <!-- ================= 播放来源（v2.7：策略、候选、手选与白名单） ================= -->
+      <section class="page" data-page="media_sources" aria-labelledby="page-title-media-sources" hidden>
+        <div class="page-head">
+          <h1 id="page-title-media-sources">播放来源</h1>
+          <div class="head-actions head-tools">
+            <div class="saved-pill save-state" data-save-pill data-state="saved" role="status" aria-live="polite"><i></i><span data-save-text>已自动保存</span><button class="retry-btn" type="button" data-retry hidden>重试</button></div>
+            <button class="ghost-btn" type="button" id="reset-media-sources"><svg class="icon" aria-hidden="true"><use href="#ic-reset"/></svg>恢复默认</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <h2 class="group-title" id="source-mode-title">选择方式</h2>
+          <div class="card">
+            <div class="row">
+              <div class="row-main">
+                <span class="label">自动选择策略</span>
+              </div>
+              <div class="row-side">
+                <div class="segmented" role="radiogroup" aria-labelledby="source-mode-title">
+                  <button class="seg b9-chip" type="button" role="radio" aria-checked="true" tabindex="0" data-source-mode="automatic">自动</button>
+                  <button class="seg b9-chip" type="button" role="radio" aria-checked="false" tabindex="-1" data-source-mode="latest">最近打开</button>
+                  <button class="seg b9-chip" type="button" role="radio" aria-checked="false" tabindex="-1" data-source-mode="preferred">优先指定应用</button>
+                </div>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-source-preferred">优先应用</span>
+              </div>
+              <div class="row-side">
+                <button class="mini-select source-select" type="button" id="source-preferred-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="source-preferred-menu" aria-labelledby="label-source-preferred source-preferred-label"><span id="source-preferred-label">不指定</span><svg class="icon" aria-hidden="true"><use href="#ic-chevron"/></svg></button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <h2 class="group-title" id="source-current-title">当前播放来源</h2>
+            <button class="btn btn-s" type="button" id="source-clear-manual" hidden>取消手选</button>
+          </div>
+          <div class="card">
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="source-current-label">尚未识别到媒体应用</span>
+              </div>
+              <div class="row-side">
+                <span class="status-pill source-status-pill" id="source-current-pill"><i></i><span id="source-current-status">未选择</span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <h2 class="group-title" id="source-candidates-title">可用来源</h2>
+            <span class="group-sub" id="source-candidates-count">0 个</span>
+          </div>
+          <div class="card" id="source-candidates-card">
+            <div class="row" id="source-candidates-empty">
+              <div class="row-main">
+                <span class="label">暂无可用来源</span>
+              </div>
+            </div>
+            <div class="source-candidates" id="source-candidates-list"></div>
+          </div>
+        </div>
+
+        <div class="group">
+          <h2 class="group-title" id="source-manual-title">手选来源</h2>
+          <div class="card">
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-source-manual">手选应用</span>
+              </div>
+              <div class="row-side">
+                <button class="mini-select source-select" type="button" id="source-manual-button" aria-haspopup="listbox" aria-expanded="false" aria-controls="source-manual-menu" aria-labelledby="label-source-manual source-manual-label"><span id="source-manual-label">不手选</span><svg class="icon" aria-hidden="true"><use href="#ic-chevron"/></svg></button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <h2 class="group-title" id="source-whitelist-title">来源白名单</h2>
+          <div class="card">
+            <div class="row">
+              <div class="row-main">
+                <span class="label" id="label-source-whitelist">启用白名单</span>
+              </div>
+              <div class="row-side">
+                <label class="switch"><input type="checkbox" id="source-whitelist-enabled" aria-labelledby="label-source-whitelist"><span class="sw-track"><span class="sw-knob"></span></span></label>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-main">
+                <span class="label">允许的应用</span>
+                <div class="source-whitelist-list" id="source-whitelist-list" role="group" aria-label="白名单应用"></div>
+                <span class="source-empty" id="source-whitelist-empty">暂无可用来源</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
 
       <!-- ================= 诊断（P3c：真实摘要 + 动作 + 关于） ================= -->
       <section class="page" data-page="diagnostics" aria-labelledby="page-title-diagnostics" hidden>
@@ -2806,6 +2931,10 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
   </button>
 </div>
 
+<!-- 播放来源页下拉（动态填充选项） -->
+<div class="mini-menu source-menu" id="source-preferred-menu" role="listbox" aria-label="优先应用" hidden></div>
+<div class="mini-menu source-menu" id="source-manual-menu" role="listbox" aria-label="手选来源" hidden></div>
+
 
 <div class="reset-all-modal" id="reset-all-modal" hidden>
   <div class="reset-all-dialog" role="dialog" aria-modal="true" aria-labelledby="reset-all-title" aria-describedby="reset-all-desc">
@@ -2860,6 +2989,23 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
   var bgInertNote = document.getElementById('bg-inert-note');
   var hotkeysStatusPill = document.getElementById('hotkeys-status-pill');
   var hotkeysRetry = document.getElementById('hotkeys-retry');
+  var sourceModeButtons = Array.prototype.slice.call(document.querySelectorAll('.seg[data-source-mode]'));
+  var sourcePreferredButton = document.getElementById('source-preferred-button');
+  var sourcePreferredLabel = document.getElementById('source-preferred-label');
+  var sourcePreferredMenu = document.getElementById('source-preferred-menu');
+  var sourceManualButton = document.getElementById('source-manual-button');
+  var sourceManualLabel = document.getElementById('source-manual-label');
+  var sourceManualMenu = document.getElementById('source-manual-menu');
+  var sourceClearManual = document.getElementById('source-clear-manual');
+  var sourceWhitelistEnabled = document.getElementById('source-whitelist-enabled');
+  var sourceWhitelistList = document.getElementById('source-whitelist-list');
+  var sourceWhitelistEmpty = document.getElementById('source-whitelist-empty');
+  var sourceCandidatesList = document.getElementById('source-candidates-list');
+  var sourceCandidatesEmpty = document.getElementById('source-candidates-empty');
+  var sourceCandidatesCount = document.getElementById('source-candidates-count');
+  var sourceCandidateSignature = '';
+  var sourceMenuSignature = '';
+  var sourceWhitelistSignature = '';
   var savePills = Array.prototype.slice.call(document.querySelectorAll('[data-save-pill]'));
   var retryButtons = Array.prototype.slice.call(document.querySelectorAll('[data-retry]'));
   // ---- 歌词页（批次 8） -------------------------------------------------------
@@ -3337,6 +3483,256 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
     if (hotkeysRetry) hotkeysRetry.hidden = !enabled;
   }
 
+  // ---- v2.7：播放来源页 ------------------------------------------------------
+  function normalizeSourceId(value) {
+    var normalized = String(value || '').trim().toLowerCase();
+    if (normalized.length > 4 && normalized.slice(-4) === '.exe') normalized = normalized.slice(0, -4);
+    return normalized;
+  }
+
+  function normalizeSourceList(values) {
+    var out = [];
+    (Array.isArray(values) ? values : []).forEach(function (value) {
+      var item = normalizeSourceId(value);
+      if (item && out.indexOf(item) === -1) out.push(item);
+    });
+    out.sort();
+    return out;
+  }
+
+  function sourceCandidateText(candidate) {
+    var title = String(candidate.title || '').trim();
+    var artist = String(candidate.artist || '').trim();
+    if (title && artist) return title + ' — ' + artist;
+    if (title) return title;
+    return candidate.source_app_id || candidate.source_id || candidate.key || '未知来源';
+  }
+
+  function setSourceStatus(labelId, pillId, text, warn) {
+    var label = document.getElementById(labelId);
+    if (label) label.textContent = text;
+    var pill = document.getElementById(pillId);
+    if (pill) pill.classList.toggle('warn', !!warn);
+  }
+
+  function sourceAppLabel(candidate) {
+    if (!candidate) return '';
+    return String(candidate.source_app_id || candidate.source_id || '').trim();
+  }
+
+  function sourceOptions(candidates, allowedOnly) {
+    var seen = {};
+    var out = [];
+    (Array.isArray(candidates) ? candidates : []).forEach(function (candidate) {
+      if (!candidate || (allowedOnly && !candidate.allowed)) return;
+      var id = normalizeSourceId(candidate.source_id);
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      out.push({ value: id, label: sourceAppLabel(candidate) || id });
+    });
+    out.sort(function (a, b) { return a.label.localeCompare(b.label, 'zh-CN') || a.value.localeCompare(b.value); });
+    return out;
+  }
+
+  function sourceOptionLabel(options, value) {
+    for (var i = 0; i < options.length; i++) if (options[i].value === value) return options[i].label;
+    return value;
+  }
+
+  function renderSourceCandidates(candidates, whitelistEnabled) {
+    if (!sourceCandidatesList) return;
+    sourceCandidatesList.textContent = '';
+    if (sourceCandidatesEmpty) sourceCandidatesEmpty.hidden = candidates.length > 0;
+    candidates.forEach(function (candidate) {
+      var row = document.createElement('div');
+      row.className = 'source-candidate';
+      row.setAttribute('data-source-key', String(candidate.key || ''));
+      var main = document.createElement('div');
+      main.className = 'source-candidate-main';
+      var title = document.createElement('span');
+      title.className = 'source-candidate-title';
+      title.textContent = sourceCandidateText(candidate);
+      var meta = document.createElement('span');
+      meta.className = 'source-candidate-meta';
+      meta.textContent = sourceAppLabel(candidate) || normalizeSourceId(candidate.source_id);
+      main.appendChild(title);
+      main.appendChild(meta);
+      row.appendChild(main);
+      var side = document.createElement('div');
+      side.className = 'source-candidate-side';
+      if (candidate.playing) {
+        var playing = document.createElement('span');
+        playing.className = 'source-badge';
+        playing.textContent = '正在播放';
+        side.appendChild(playing);
+      }
+      if (candidate.recovering) {
+        var recovering = document.createElement('span');
+        recovering.className = 'source-badge';
+        recovering.textContent = '恢复中';
+        side.appendChild(recovering);
+      }
+      if (candidate.selected) {
+        var selected = document.createElement('span');
+        selected.className = 'source-badge';
+        selected.textContent = '当前显示';
+        side.appendChild(selected);
+      }
+      if (whitelistEnabled && !candidate.allowed) {
+        var blocked = document.createElement('span');
+        blocked.className = 'source-badge source-badge--warn';
+        blocked.textContent = '不在白名单';
+        side.appendChild(blocked);
+      }
+      row.appendChild(side);
+      sourceCandidatesList.appendChild(row);
+    });
+  }
+
+  function buildSourceOption(value, label, selected) {
+    var option = document.createElement('button');
+    option.type = 'button';
+    option.className = 'mini-option';
+    option.setAttribute('role', 'option');
+    option.setAttribute('data-source-value', value);
+    option.setAttribute('aria-selected', selected ? 'true' : 'false');
+    option.setAttribute('tabindex', '-1');
+    var text = document.createElement('span');
+    text.className = 'opt-text';
+    var name = document.createElement('span');
+    name.className = 'opt-name';
+    name.textContent = label;
+    text.appendChild(name);
+    option.appendChild(text);
+    var check = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    check.setAttribute('class', 'icon opt-check');
+    check.setAttribute('aria-hidden', 'true');
+    var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#ic-check');
+    check.appendChild(use);
+    option.appendChild(check);
+    return option;
+  }
+
+  function fillSourceMenu(menu, options, selected) {
+    if (!menu) return;
+    menu.textContent = '';
+    options.forEach(function (item) {
+      menu.appendChild(buildSourceOption(item.value, item.label, item.value === selected));
+    });
+  }
+
+  function renderSourceMenus(candidates, preferred, manual) {
+    var all = sourceOptions(candidates, false);
+    var allowed = sourceOptions(candidates, true);
+    var allMap = {};
+    all.forEach(function (item) { allMap[item.value] = item.label; });
+    var preferredOptions = [{ value: '', label: '不指定' }].concat(allowed);
+    if (preferred && !allMap[preferred]) preferredOptions.push({ value: preferred, label: preferred });
+    if (preferred && allMap[preferred] && !allowed.some(function (item) { return item.value === preferred; })) {
+      preferredOptions.push({ value: preferred, label: allMap[preferred] });
+    }
+    var manualOptions = [{ value: '', label: '不手选' }].concat(allowed);
+    if (manual && !allMap[manual]) manualOptions.push({ value: manual, label: manual });
+    if (manual && allMap[manual] && !allowed.some(function (item) { return item.value === manual; })) {
+      manualOptions.push({ value: manual, label: allMap[manual] });
+    }
+    fillSourceMenu(sourcePreferredMenu, preferredOptions, preferred);
+    fillSourceMenu(sourceManualMenu, manualOptions, manual);
+    var preferredDisabled = allowed.length === 0 && !preferred;
+    var manualDisabled = allowed.length === 0 && !manual;
+    if (sourcePreferredButton) {
+      sourcePreferredButton.disabled = preferredDisabled;
+      if (sourcePreferredLabel) sourcePreferredLabel.textContent = preferredDisabled ? '暂无可用来源' : (preferred ? sourceOptionLabel(preferredOptions, preferred) : '不指定');
+    }
+    if (sourceManualButton) {
+      sourceManualButton.disabled = manualDisabled;
+      if (sourceManualLabel) sourceManualLabel.textContent = manualDisabled ? '暂无可用来源' : (manual ? sourceOptionLabel(manualOptions, manual) : '不手选');
+    }
+  }
+
+  function renderSourceWhitelist(candidates, allowed) {
+    if (!sourceWhitelistList) return;
+    var entries = sourceOptions(candidates, false);
+    var seen = {};
+    entries.forEach(function (item) { seen[item.value] = true; });
+    allowed.forEach(function (id) {
+      if (!seen[id]) {
+        entries.push({ value: id, label: id });
+        seen[id] = true;
+      }
+    });
+    entries.sort(function (a, b) { return a.label.localeCompare(b.label, 'zh-CN') || a.value.localeCompare(b.value); });
+    sourceWhitelistList.textContent = '';
+    entries.forEach(function (entry) {
+      var label = document.createElement('label');
+      label.className = 'source-whitelist-item';
+      var checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = allowed.indexOf(entry.value) !== -1;
+      checkbox.setAttribute('data-source-whitelist', entry.value);
+      var text = document.createElement('span');
+      text.textContent = entry.label;
+      label.appendChild(checkbox);
+      label.appendChild(text);
+      sourceWhitelistList.appendChild(label);
+    });
+    if (sourceWhitelistEmpty) sourceWhitelistEmpty.hidden = entries.length > 0;
+  }
+
+  function applyMediaSources(config, meta) {
+    var sources = (meta && meta.media_sources) || {};
+    var candidates = Array.isArray(sources.candidates) ? sources.candidates : [];
+    var mode = config.media_sources_selection === 'latest' ? 'latest' : (config.media_sources_selection === 'preferred' ? 'preferred' : 'automatic');
+    setB9Radio(sourceModeButtons, mode, 'data-source-mode');
+    var preferred = normalizeSourceId(config.media_sources_preferred_source || '');
+    var manual = normalizeSourceId(sources.manual_source || config.media_sources_manual_source || '');
+    var whitelistEnabled = config.media_sources_whitelist_enabled === true;
+    if (sourceWhitelistEnabled) sourceWhitelistEnabled.checked = whitelistEnabled;
+    var allowed = normalizeSourceList(config.media_sources_allowed_sources);
+    var waiting = manual !== '' && sources.waiting_manual === true;
+
+    var currentLabel = document.getElementById('source-current-label');
+    var selected = candidates.filter(function (candidate) { return candidate && candidate.selected; })[0] || null;
+    if (selected) {
+      if (currentLabel) currentLabel.textContent = sourceCandidateText(selected);
+      setSourceStatus('source-current-status', 'source-current-pill',
+        manual && waiting ? '等待手选' : (selected.playing ? '正在播放' : (selected.recovering ? '恢复中' : '已连接')),
+        !!selected.recovering || !selected.allowed || (manual !== '' && waiting));
+    } else if (manual && waiting) {
+      if (currentLabel) currentLabel.textContent = '等待手选来源：' + manual;
+      setSourceStatus('source-current-status', 'source-current-pill', '等待中', true);
+    } else if (candidates.length > 0) {
+      if (currentLabel) currentLabel.textContent = '没有符合筛选条件的来源';
+      setSourceStatus('source-current-status', 'source-current-pill', '已过滤', true);
+    } else {
+      if (currentLabel) currentLabel.textContent = '尚未识别到媒体应用';
+      setSourceStatus('source-current-status', 'source-current-pill', '未选择', false);
+    }
+    if (sourceClearManual) sourceClearManual.hidden = !manual;
+
+    if (sourceCandidatesCount) sourceCandidatesCount.textContent = candidates.length + ' 个';
+    var candidateSignature = JSON.stringify({ candidates: candidates, whitelistEnabled: whitelistEnabled });
+    if (candidateSignature !== sourceCandidateSignature) {
+      sourceCandidateSignature = candidateSignature;
+      renderSourceCandidates(candidates, whitelistEnabled);
+    }
+    var menuModel = candidates.map(function (candidate) {
+      return [normalizeSourceId(candidate.source_id), sourceAppLabel(candidate), candidate.allowed === true];
+    });
+    var menuSignature = JSON.stringify({ candidates: menuModel, preferred: preferred, manual: manual });
+    if (menuSignature !== sourceMenuSignature) {
+      sourceMenuSignature = menuSignature;
+      renderSourceMenus(candidates, preferred, manual);
+    }
+    var whitelistOptions = sourceOptions(candidates, false).map(function (item) { return item.value; });
+    var whitelistSignature = JSON.stringify({ candidates: whitelistOptions, allowed: allowed });
+    if (whitelistSignature !== sourceWhitelistSignature) {
+      sourceWhitelistSignature = whitelistSignature;
+      renderSourceWhitelist(candidates, allowed);
+    }
+  }
+
   function applyDiagnostics(config, meta, diagnosticsText) {
     var sceneLabels = { stillwater: '静水' };
     var sceneName = sceneLabels[config.media_bar_scene] || '静水';
@@ -3486,7 +3882,137 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
     post({ type: 'set', key: 'spectrum_capture_source', value: value });
   });
 
-  [['reset-layout', 'layout'], ['reset-background', 'background'], ['reset-hotkeys', 'hotkeys'], ['reset-diagnostics', 'diagnostics']].forEach(function (pair) {
+  // ---- v2.7：播放来源页接线 --------------------------------------------------
+  var sourceMenuControllers = [];
+
+  function wireSourceMenu(kind, button, menu) {
+    if (!button || !menu) return null;
+    var controller = {
+      kind: kind,
+      button: button,
+      menu: menu,
+      expanded: false,
+      options: function () { return Array.prototype.slice.call(menu.querySelectorAll('.mini-option')); },
+      close: function (returnFocus) {
+        if (!controller.expanded) return;
+        controller.expanded = false;
+        menu.hidden = true;
+        button.setAttribute('aria-expanded', 'false');
+        if (returnFocus) button.focus();
+      },
+      pick: function (value) {
+        controller.close(true);
+        if (kind === 'preferred') {
+          post({ type: 'set', key: 'media_sources_preferred_source', value: value });
+        } else {
+          post({ type: 'set', key: 'media_sources_manual_source', value: value });
+        }
+      }
+    };
+    function openMenu() {
+      if (controller.expanded || button.disabled) return;
+      sourceMenuControllers.forEach(function (other) {
+        if (other !== controller) other.close(false);
+      });
+      controller.expanded = true;
+      menu.hidden = false;
+      button.setAttribute('aria-expanded', 'true');
+      var rect = button.getBoundingClientRect();
+      var menuRect = menu.getBoundingClientRect();
+      var top = rect.bottom + 6;
+      if (top + menuRect.height > window.innerHeight - 8) top = rect.top - menuRect.height - 6;
+      var left = Math.max(8, Math.min(rect.right - menuRect.width, window.innerWidth - menuRect.width - 8));
+      top = Math.max(8, Math.min(top, window.innerHeight - menuRect.height - 8));
+      menu.style.left = Math.round(left) + 'px';
+      menu.style.top = Math.round(top) + 'px';
+      var opts = controller.options();
+      var current = opts.filter(function (o) { return o.getAttribute('aria-selected') === 'true'; })[0] || opts[0];
+      if (current) current.focus();
+    }
+    button.addEventListener('click', function () {
+      if (controller.expanded) controller.close(false); else openMenu();
+    });
+    button.addEventListener('keydown', function (event) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); openMenu(); }
+      else if (event.key === 'Escape') controller.close(false);
+    });
+    menu.addEventListener('click', function (event) {
+      var target = event.target;
+      var option = target && target.closest ? target.closest('.mini-option') : null;
+      if (!option || !menu.contains(option)) return;
+      controller.pick(option.getAttribute('data-source-value') || '');
+    });
+    menu.addEventListener('keydown', function (event) {
+      var opts = controller.options();
+      var index = opts.indexOf(document.activeElement);
+      if (event.key === 'ArrowDown') { event.preventDefault(); if (opts.length) opts[(index + 1 + opts.length) % opts.length].focus(); }
+      else if (event.key === 'ArrowUp') { event.preventDefault(); if (opts.length) opts[(index - 1 + opts.length) % opts.length].focus(); }
+      else if (event.key === 'Home') { event.preventDefault(); if (opts.length) opts[0].focus(); }
+      else if (event.key === 'End') { event.preventDefault(); if (opts.length) opts[opts.length - 1].focus(); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); controller.close(true); }
+      else if (event.key === 'Tab') { controller.close(false); }
+      else if (event.key === ' ' || event.key === 'Enter') { event.preventDefault(); if (index >= 0) opts[index].click(); }
+    });
+    return controller;
+  }
+
+  sourceMenuControllers = [
+    wireSourceMenu('preferred', sourcePreferredButton, sourcePreferredMenu),
+    wireSourceMenu('manual', sourceManualButton, sourceManualMenu)
+  ].filter(Boolean);
+  document.addEventListener('click', function (event) {
+    sourceMenuControllers.forEach(function (controller) {
+      if (!controller.expanded) return;
+      var target = event.target;
+      if (controller.menu.contains(target) || controller.button.contains(target)) return;
+      controller.close(false);
+    });
+  });
+
+  wireB9Radio(sourceModeButtons, 'data-source-mode', function (mode) {
+    if (mode !== 'automatic' && mode !== 'latest' && mode !== 'preferred') return;
+    setB9Radio(sourceModeButtons, mode, 'data-source-mode');
+    if (mode === 'preferred') {
+      var chosen = normalizeSourceId(state && state.config ? state.config.media_sources_preferred_source : '');
+      if (!chosen) {
+        var candidates = (state && state.meta && state.meta.media_sources && Array.isArray(state.meta.media_sources.candidates)) ? state.meta.media_sources.candidates : [];
+        var first = candidates.filter(function (candidate) { return candidate && candidate.allowed && normalizeSourceId(candidate.source_id); })[0];
+        if (first) chosen = normalizeSourceId(first.source_id);
+      }
+      if (chosen) {
+        post({ type: 'set', key: 'media_sources_preferred_source', value: chosen });
+        return;
+      }
+    }
+    post({ type: 'set', key: 'media_sources_selection', value: mode });
+  });
+
+  if (sourceClearManual) {
+    sourceClearManual.addEventListener('click', function () {
+      post({ type: 'set', key: 'media_sources_manual_source', value: '' });
+    });
+  }
+  if (sourceWhitelistEnabled) {
+    sourceWhitelistEnabled.addEventListener('change', function () {
+      post({ type: 'set', key: 'media_sources_whitelist_enabled', value: sourceWhitelistEnabled.checked });
+    });
+  }
+  if (sourceWhitelistList) {
+    sourceWhitelistList.addEventListener('change', function (event) {
+      var target = event.target;
+      if (!target || !target.matches || !target.matches('input[data-source-whitelist]')) return;
+      var allowed = Array.prototype.slice.call(sourceWhitelistList.querySelectorAll('input[data-source-whitelist]')).filter(function (box) {
+        return box.checked;
+      }).map(function (box) {
+        return normalizeSourceId(box.getAttribute('data-source-whitelist'));
+      });
+      allowed = normalizeSourceList(allowed);
+      if (allowed.length > 128) allowed = allowed.slice(0, 128);
+      post({ type: 'set', key: 'media_sources_allowed_sources', value: allowed });
+    });
+  }
+
+  [['reset-layout', 'layout'], ['reset-background', 'background'], ['reset-hotkeys', 'hotkeys'], ['reset-media-sources', 'media_sources'], ['reset-diagnostics', 'diagnostics']].forEach(function (pair) {
     var btn = document.getElementById(pair[0]);
     if (btn) btn.addEventListener('click', function () { post({ type: 'reset_page', page: pair[1] }); });
   });
@@ -3571,6 +4097,7 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
     applyBackground(config);
     applySpectrumCapture(config, message.diagnostics_text || '');
     applyHotkeys(config, meta);
+    applyMediaSources(config, meta);
     applyDiagnostics(config, meta, message.diagnostics_text || '');
     setMaximized(!!meta.maximized);
     if (message.save) applySave(message.save);
@@ -3706,6 +4233,14 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
     si('hotkey-next', 'hotkeys', '下一首', '快捷键 · 固定热键', '下一首 下一曲 切歌 快捷键 热键 ctrl alt right', '#hk-row-next'),
     si('hotkey-toggle-visible', 'hotkeys', '显示 / 隐藏媒体条', '快捷键 · 固定热键', '显示 隐藏 媒体条 显示媒体条 隐藏媒体条 显示/隐藏媒体条 快捷键 热键 ctrl alt h', '#hk-row-visible'),
     si('hotkey-toggle-lyrics', 'hotkeys', '歌词开 / 关', '快捷键 · 固定热键', '歌词 开关 歌词开关 歌词开/关 显示歌词 隐藏歌词 快捷键 热键 ctrl alt l', '#hk-row-lyrics'),
+
+    si('source-mode', 'media_sources', '播放来源选择方式', '播放来源 · 选择方式', '播放来源 媒体来源 来源 自动 最近会话 最近 偏好 优先指定应用 手选 白名单 过滤 smtc', '[role="radiogroup"][aria-labelledby="source-mode-title"]', '.seg[tabindex="0"]', '[role="radiogroup"][aria-labelledby="source-mode-title"]'),
+    si('source-preferred', 'media_sources', '优先应用', '播放来源 · 选择方式', '优先应用 优先指定应用 偏好应用 下拉 preferred', '#source-preferred-button'),
+    si('source-current', 'media_sources', '当前播放来源', '播放来源 · 当前播放来源', '当前播放来源 当前来源 正在播放 来源状态 当前显示', '#source-current-label'),
+    si('source-candidates', 'media_sources', '可用来源', '播放来源 · 可用来源', '可用来源 候选来源 播放来源 smtc 媒体应用 来源列表 candidates', '#source-candidates-card'),
+    si('source-manual', 'media_sources', '手选来源', '播放来源 · 手选来源', '手选来源 手动来源 手动指定 持久化 记住来源 manual', '#source-manual-button'),
+    si('source-whitelist', 'media_sources', '来源白名单', '播放来源 · 来源白名单', '来源白名单 白名单 允许应用 过滤来源 只允许 whitelist', 'input#source-whitelist-enabled'),
+    si('source-whitelist-list', 'media_sources', '白名单应用', '播放来源 · 来源白名单', '白名单来源 白名单列表 允许来源 允许应用 whitelist allowed', '#source-whitelist-list'),
 
     si('diagnostics-enabled', 'diagnostics', '采集诊断信息', '诊断 · 诊断与日志', '采集诊断信息 诊断采集 诊断开关 诊断 enabled', 'input[data-key="diagnostics_enabled"]'),
     si('diagnostics-to-log', 'diagnostics', '导出诊断到日志', '诊断 · 诊断与日志', '导出诊断到日志 诊断日志 自动记录日志 写入日志 to log', 'input[data-key="diagnostics_to_log"]')
@@ -4694,6 +5229,34 @@ html[data-edge] body, html[data-edge] body * { cursor: var(--resize-cursor, defa
           statusText: document.getElementById('hotkeys-status-text') ? document.getElementById('hotkeys-status-text').textContent : '',
           statusWarn: hotkeysStatusPill ? hotkeysStatusPill.classList.contains('warn') : false,
           retryVisible: hotkeysRetry ? !hotkeysRetry.hidden : false
+        },
+        mediaSources: {
+          mode: (sourceModeButtons.filter(function (b) { return b.classList.contains('active'); })[0] || { getAttribute: function () { return null; } }).getAttribute('data-source-mode'),
+          preferred: sourcePreferredLabel ? sourcePreferredLabel.textContent : '',
+          preferredValue: state && state.config ? (state.config.media_sources_preferred_source || '') : '',
+          manual: sourceManualLabel ? sourceManualLabel.textContent : '',
+          manualValue: state && state.config ? (state.config.media_sources_manual_source || '') : '',
+          whitelistEnabled: sourceWhitelistEnabled ? !!sourceWhitelistEnabled.checked : false,
+          allowed: normalizeSourceList(state && state.config ? state.config.media_sources_allowed_sources : []),
+          currentLabel: document.getElementById('source-current-label') ? document.getElementById('source-current-label').textContent : '',
+          currentStatus: document.getElementById('source-current-status') ? document.getElementById('source-current-status').textContent : '',
+          candidates: Array.prototype.slice.call(document.querySelectorAll('#source-candidates-list .source-candidate')).map(function (row) {
+            return {
+              key: row.getAttribute('data-source-key'),
+              title: row.querySelector('.source-candidate-title') ? row.querySelector('.source-candidate-title').textContent : '',
+              meta: row.querySelector('.source-candidate-meta') ? row.querySelector('.source-candidate-meta').textContent : '',
+              badges: Array.prototype.slice.call(row.querySelectorAll('.source-badge')).map(function (b) { return b.textContent; })
+            };
+          }),
+          preferredOptions: Array.prototype.slice.call(document.querySelectorAll('#source-preferred-menu .mini-option')).map(function (b) {
+            return { value: b.getAttribute('data-source-value'), label: b.querySelector('.opt-name') ? b.querySelector('.opt-name').textContent : '', selected: b.getAttribute('aria-selected') === 'true' };
+          }),
+          manualOptions: Array.prototype.slice.call(document.querySelectorAll('#source-manual-menu .mini-option')).map(function (b) {
+            return { value: b.getAttribute('data-source-value'), label: b.querySelector('.opt-name') ? b.querySelector('.opt-name').textContent : '', selected: b.getAttribute('aria-selected') === 'true' };
+          }),
+          whitelistOptions: Array.prototype.slice.call(document.querySelectorAll('#source-whitelist-list input[data-source-whitelist]')).map(function (box) {
+            return { value: box.getAttribute('data-source-whitelist'), label: box.nextElementSibling ? box.nextElementSibling.textContent : '', checked: !!box.checked };
+          })
         },
         diagnostics: {
           text: diagPre ? diagPre.textContent : '',

@@ -15,6 +15,10 @@ meowody-win = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[dev-dependencies]
+# 仅集成测试使用：启动本 exe 的 `--smtc-worker` 子进程并走真实安全命名管道。
+meowody-media = { workspace = true }
+
 [build-dependencies]
 # 只做一件事：把 assets/meowody.ico 与 version 信息写进 exe 的资源段。
 # **不生成 manifest**——DPI 感知是运行时调的（`enable_per_monitor_v2()`），

@@ -2,14 +2,30 @@
 
 Meowody 本身以 GNU General Public License v3.0 only（`GPL-3.0-only`）发布。本文件汇总项目中使用的第三方组件、参考实现与致谢信息；各第三方组件仍适用其各自的许可证。
 
-## 1. 设计灵感与致谢
+## 1. 设计启发与代码复用
 
 特别感谢 **AF-Desktop** 及其前代 **AF Media Bar**（作者 AmorFate）在任务栏媒体条交互与界面设计上给予 Meowody 的启发，以及 AmorFate 的开源分享：
 
 - AF-Desktop（Rust 版本）：<https://github.com/af-desktop/AF-Desktop>，GPL-3.0-only。
 - 旧版 AF Media Bar：MIT License。
 
-Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。若版本引入或复用其他项目的代码，将在本文件中补充相应的许可证与版权声明。
+Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。
+
+### 1.1 AF-Desktop 代码复用（GPL-3.0-only，commit `4551aff`）
+
+自 v2.7.0 起，Meowody 的 SMTC 子进程隔离、可靠性增强与通用多会话来源选择部分复用/改编了 AF-Desktop commit `4551aff` 的源码。AF-Desktop 的版权归 AmorFate 及贡献者所有，按 GPL-3.0-only 许可使用；Meowody 的修改同样以 GPL-3.0-only 发布。原始 AF-Desktop 的 `.rs` 文件未含 SPDX 头，本仓库中直接改编的每个文件均在顶部补充了 `SPDX-License-Identifier: GPL-3.0-only` 与“改编自 af-desktop/AF-Desktop commit `4551aff`”的来源注释，未改标为纯 YunQian 版权：
+
+- `crates/meowody-media/src/recovery.rs`：改编自 `crates/af-media/src/smtc_recovery.rs` 的 `RecoveryPolicy`（60 秒滑动窗口、5 次熔断、30 秒半开探测、200/1000/3000/10000ms 退避）；时间源改为调用方传入单调毫秒。
+- `crates/meowody-media/src/diagnostic_gate.rs`：改编自 `apps/af-runtime/src/media/independent.rs` 中的 `DiagnosticGate`（同阶段 60 秒限频与恢复补记）。
+- `crates/meowody-media/src/smtc_protocol.rs`：改编自 `apps/af-runtime/src/smtc_protocol.rs` 的 13 字节帧头、长度限额与请求/响应/事件模型；改为同步 `std` I/O 并加入 Meowody 的 `WireSession`、`generation` 与诊断事件。
+- `crates/meowody-media/src/smtc_ipc.rs`：改编自 `crates/af-wire/src/security.rs` 与 `apps/af-runtime/src/smtc.rs` 的登录 SID、SDDL 安全描述符、命名管道创建/连接与对端 PID/SID 校验；改为 `windows` 同步封装的 `FILE_FLAG_OVERLAPPED` I/O。
+- `crates/meowody-media/src/smtc_worker.rs`：改编自 `apps/af-runtime/src/smtc_worker.rs` 与 `apps/af-runtime/src/winrt.rs` 的子进程骨架、父进程看门、MTA apartment、异步取消守卫、捕获版本双检、`last_good` 回退、缩略图流关闭/短读校验与 512px JPEG 压缩流水线；通用多会话枚举（`GetSessions()` 最多 64 个会话、目录 revision 与 track revision 双检）改编自同文件 `capture_sessions` 一带的实现。
+- `crates/meowody-media/src/smtc_client.rs`：改编自 `apps/af-runtime/src/smtc.rs` 的 JobObject 托管、看门退避/熔断、独立读帧线程、请求超时与诊断限频，并使用通用多会话目录决定当前来源；主进程保留 Meowody 的封面缓存与残影状态机。
+- `crates/meowody-media/src/directory.rs`：改编自 `crates/af-media/src/lib.rs` 的 `Candidate`、`Policy`、`SelectionMode`、`Observation`、`Selection` 与 `Directory`（自动优先正在播放、最近会话优先、偏好应用、白名单、缺失来源 3 秒宽限与 key 迁移）；已剥离 netease/kugou 等播放器专用别名与浏览器名单，改为任何来源通用的归一化规则。
+- `crates/meowody-media/src/smtc.rs`：`normalize_timeline`、`source_id` 与 15 秒外推封顶分别改编自 `apps/af-runtime/src/smtc.rs`、`crates/af-media/src/lib.rs` 与 `apps/af-host/src/native/media.rs`；`ArtworkTracker` 为 Meowody 既有实现。
+- `crates/meowody-media/src/artwork.rs`：封面解码的 `image::Limits` 限额思路参考 `apps/af-runtime/src/smtc_worker.rs` 的 `MAX_ARTWORK_DECODE_DIM`/`MAX_ARTWORK_DECODE_ALLOC` 设置；仅采用限额思路，输出仍保持 Meowody 的 RGBA8 透明通道。
+
+上述复用不改变 Lyricify-Lyrics-Helper（Apache-2.0）在第 2 节的归属，也不代表 Meowody 与 AmorFate 存在隶属、合作或背书关系。
 
 ## 2. 参考实现
 

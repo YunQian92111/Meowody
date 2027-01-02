@@ -18,6 +18,17 @@ use crate::snapshot::Artwork;
 /// 上限取 8 是因为要覆盖「连续切歌 50 次」（AC-1.3）时的抖动，同时不让缓存无限增长。
 pub const MAX_ENTRIES: usize = 8;
 
+/// 每个播放来源预留的封面条目数（S6 §6.5：多会话同时有封面时按会话分桶预留）。
+///
+/// 沿用单会话上限 8 条：每张 96×96 RGBA8 = 36 KiB，8 条 ≈ 288 KiB。
+pub const MAX_ENTRIES_PER_SESSION: usize = MAX_ENTRIES;
+
+/// 多会话封面缓存默认覆盖的来源数（8 个来源 × 8 条 = 64 条 ≈ 2.25 MiB）。
+pub const DEFAULT_CACHED_SESSIONS: usize = 8;
+
+/// 多会话封面缓存允许覆盖的最大来源数；超过时按该上限封顶，避免无界增长。
+pub const MAX_CACHED_SESSIONS: usize = 64;
+
 /// 曲目元数据身份（标题 + 艺术家 + 专辑）。
 ///
 /// 只用于判断「是不是换歌了、这张图是不是上一首的残影」；**不再当作封面缓存的
@@ -315,6 +326,16 @@ impl ArtworkCache {
         }
     }
 
+    /// 按「同时有封面的会话数」预留容量：每个会话 [`MAX_ENTRIES_PER_SESSION`] 条。
+    ///
+    /// 会话数夹在 `1..=MAX_CACHED_SESSIONS`；解码内存峰值仍由单次
+    /// [`crate::artwork::MAX_ARTWORK_DECODE_DIM`] / [`crate::artwork::MAX_ARTWORK_DECODE_ALLOC`]
+    /// 与串行解码保证，这里只限制解码后位图缓存的总条目数。
+    pub fn for_sessions(sessions: usize) -> Self {
+        let sessions = sessions.clamp(1, MAX_CACHED_SESSIONS);
+        Self::with_capacity(sessions * MAX_ENTRIES_PER_SESSION)
+    }
+
     /// 查缓存（`fp` = 缩略图字节的 [`bytes_fingerprint`]）；命中则更新 LRU 时间戳。
     pub fn get(&mut self, fp: u64) -> Option<Artwork> {
         self.tick += 1;
@@ -418,6 +439,25 @@ mod tests {
     #[test]
     fn default_capacity_matches_constant() {
         assert_eq!(ArtworkCache::default().capacity(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn multi_session_capacity_is_bucketed_per_session_and_bounded() {
+        assert_eq!(MAX_ENTRIES_PER_SESSION, 8);
+        assert_eq!(
+            ArtworkCache::for_sessions(DEFAULT_CACHED_SESSIONS).capacity(),
+            MAX_ENTRIES_PER_SESSION * DEFAULT_CACHED_SESSIONS
+        );
+        assert_eq!(ArtworkCache::for_sessions(0).capacity(), MAX_ENTRIES_PER_SESSION);
+        assert_eq!(
+            ArtworkCache::for_sessions(usize::MAX).capacity(),
+            MAX_ENTRIES_PER_SESSION * MAX_CACHED_SESSIONS
+        );
+        let mut cache = ArtworkCache::for_sessions(2);
+        for seed in 1..=20u8 {
+            cache.insert(fp(seed as u64), art(seed));
+        }
+        assert_eq!(cache.len(), 16, "两个会话最多保留 2×8 条位图");
     }
 
     #[test]
@@ -771,14 +811,11 @@ mod tests {
         );
     }
 
-    /// 接线锁：`smtc.rs` 必须**每轮**无条件读缩略图字节（不能再有「先查缓存、命中就跳过读取」）。
+    /// 接线锁：路线 C 后子进程只在主进程**按需**请求 Artwork 时读缩略图字节；
+    /// 主进程仍必须按内容指纹（而不是曲目 key）解析封面，不能回到每 50ms 无条件读图。
     #[test]
     fn smtc_re_reads_thumbnail_on_every_snapshot() {
         let src = include_str!("smtc.rs");
-        assert!(
-            src.contains("let bytes = match props.Thumbnail()"),
-            "smtc.rs 没有在每轮快照里无条件读 props.Thumbnail()"
-        );
         let resolve = src
             .split("fn resolve_artwork")
             .nth(1)
@@ -786,6 +823,23 @@ mod tests {
         assert!(
             resolve.contains("let fp = crate::cache::bytes_fingerprint(bytes);"),
             "resolve_artwork 必须用字节指纹判断封面内容是否变了"
+        );
+        let client = include_str!("smtc_client.rs");
+        assert!(
+            client.contains("session.artwork_available && !key.is_empty() && (target_changed || retry_due)"),
+            "smtc_client 必须按 generation / 残影重试间隔按需请求封面"
+        );
+        assert!(
+            client.contains("WorkerRequest::Artwork {"),
+            "smtc_client 必须经管道请求 Artwork"
+        );
+        assert!(
+            client.contains("self.tracker") && client.contains(".resolve_artwork("),
+            "主进程必须用 ArtworkTracker 解析按需取回的封面字节"
+        );
+        assert!(
+            !client.contains("props.Thumbnail()"),
+            "主进程不得再直接调用 WinRT props.Thumbnail()"
         );
     }
 

@@ -12,8 +12,21 @@
 //! 照 AF-Media-Bar 的 `ArtworkAccentExtractor` **思路**（主色量化）自写：
 //! 把缩略图按 4×4 网格采样、按 HSV 饱和度加权投票、排除过暗/过亮的颜色，
 //! 取票数最高的桶的代表色。**不是**复制它的代码。
+//!
+//! # 资源限额
+//!
+//! 解码前通过 [`image::Limits`] 收紧资源上限：单边最大 [`MAX_ARTWORK_DECODE_DIM`]
+//! （4096 px）、解码期最大分配 [`MAX_ARTWORK_DECODE_ALLOC`]（64 MiB）。超限图片
+//! （超宽/超高图、声明尺寸巨大的解压炸弹）在按声明尺寸分配整张位图之前就返回
+//! [`ArtworkError::Decode`]。
+//!
+//! 限额数值与「先设限额再 `decode()`」的做法参考 AF-Desktop（GPL-3.0-only，
+//! <https://github.com/af-desktop/AF-Desktop>，commit `4551aff`，版权归 AmorFate
+//! 及贡献者）的 `apps/af-runtime/src/smtc_worker.rs:45-47,804-808`。这里只沿用其
+//! 限额思路，**不**搬它的 `#181818` 铺底或 JPEG 重编码路径：Meowody 封面保持
+//! RGBA8，透明通道原样保留，不给透明像素铺底色。
 
-use image::{DynamicImage, imageops::FilterType};
+use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
 
 use crate::snapshot::Artwork;
 
@@ -40,14 +53,29 @@ impl std::fmt::Display for ArtworkError {
 
 impl std::error::Error for ArtworkError {}
 
+/// 封面解码的单边最大像素数（宽、高分别限制）。
+///
+/// 参考 af-desktop/AF-Desktop commit `4551aff`
+/// （`apps/af-runtime/src/smtc_worker.rs:45-47` 的 `MAX_ARTWORK_DECODE_DIM`）。
+pub const MAX_ARTWORK_DECODE_DIM: u32 = 4096;
+
+/// 单次封面解码允许的最大分配字节数（64 MiB）。
+///
+/// 参考 af-desktop/AF-Desktop commit `4551aff`
+/// （`apps/af-runtime/src/smtc_worker.rs:45-47` 的 `MAX_ARTWORK_DECODE_ALLOC`）。
+pub const MAX_ARTWORK_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
 /// 把任意图片字节解码、居中裁方、缩放到 `size × size`，并提取强调色。
 ///
 /// `size` 一般传 `px_from_epx(SHORT_EDGE_EPX, dpi)`（布局给的短边）。
+///
+/// 解码前先设资源限额（见 `decode_with_limits`），超限一律映射为
+/// [`ArtworkError::Decode`]。输出始终是 RGBA8，透明通道原样保留，不铺任何底色。
 pub fn decode(data: &[u8], size: u32) -> Result<Artwork, ArtworkError> {
     if size == 0 {
         return Err(ArtworkError::EmptyTarget);
     }
-    let img = image::load_from_memory(data).map_err(|e| ArtworkError::Decode(e.to_string()))?;
+    let img = decode_with_limits(data)?;
     let squared = center_square(img);
     let scaled = squared.resize_exact(size, size, FilterType::Triangle);
     let rgba = scaled.to_rgba8();
@@ -62,6 +90,30 @@ pub fn decode(data: &[u8], size: u32) -> Result<Artwork, ArtworkError> {
         rgba: pixels,
         accent,
     })
+}
+
+/// 带资源限额的格式嗅探 + 解码。
+///
+/// 与原先的 `image::load_from_memory` 等价（它本身就是
+/// `ImageReader::new(Cursor::new(data)).with_guessed_format()?.decode()?`），
+/// 只是在 `decode()` 前通过 `reader.limits(..)` 设上 [`image::Limits`]：
+/// 宽、高各不超过 [`MAX_ARTWORK_DECODE_DIM`]，解码期分配不超过
+/// [`MAX_ARTWORK_DECODE_ALLOC`]。
+///
+/// 限额设置方式参考 af-desktop/AF-Desktop commit `4551aff`
+/// （`apps/af-runtime/src/smtc_worker.rs:804-808`：`image::Limits::default()`
+/// 后逐项收紧再 `reader.limits(limits)`）。`image::Limits` 是 `#[non_exhaustive]`，
+/// 所以同样用字段赋值而不是结构体字面量。只借限额思路，不借其铺底/重编码。
+fn decode_with_limits(data: &[u8]) -> Result<DynamicImage, ArtworkError> {
+    let mut reader = ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| ArtworkError::Decode(e.to_string()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_ARTWORK_DECODE_DIM);
+    limits.max_image_height = Some(MAX_ARTWORK_DECODE_DIM);
+    limits.max_alloc = Some(MAX_ARTWORK_DECODE_ALLOC);
+    reader.limits(limits);
+    reader.decode().map_err(|e| ArtworkError::Decode(e.to_string()))
 }
 
 /// 居中裁成正方形（非正方形源图不拉伸，AC-1.2「不拉伸、不留黑边」）。
@@ -580,6 +632,17 @@ mod tests {
         buf
     }
 
+    /// 把任意 RGBA 图编码成 PNG 字节（透明通道/限额夹具用）。
+    fn rgba_png(img: image::RgbaImage) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let dynimg = DynamicImage::ImageRgba8(img);
+            let mut cursor = std::io::Cursor::new(&mut buf);
+            dynimg.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        }
+        buf
+    }
+
     #[test]
     fn decode_returns_square_of_requested_size() {
         let png = solid_png(80, 40, [200, 40, 40]);
@@ -630,6 +693,163 @@ mod tests {
     fn bad_bytes_are_decode_error() {
         let e = decode(b"not an image at all", 32);
         assert!(matches!(e, Err(ArtworkError::Decode(_))));
+    }
+
+    /// 限额 1/4：超宽或超高的 PNG 在按声明尺寸分配整张位图之前就被拒绝，不 panic。
+    /// 4097×8 / 8×4097 的纯色 PNG 压缩后只有几 KB，夹具本身很小。
+    #[test]
+    fn oversized_dimension_png_is_rejected_by_decode_limits() {
+        assert_eq!(MAX_ARTWORK_DECODE_DIM, 4096);
+        assert_eq!(MAX_ARTWORK_DECODE_ALLOC, 64 * 1024 * 1024);
+
+        let wide = rgba_png(image::RgbaImage::from_pixel(4097, 8, image::Rgba([200, 40, 40, 255])));
+        let tall = rgba_png(image::RgbaImage::from_pixel(8, 4097, image::Rgba([40, 200, 40, 255])));
+        for (name, png) in [("超宽 4097×8", &wide), ("超高 8×4097", &tall)] {
+            let err = decode(png, 72).expect_err(&format!("{name} 应被限额拒绝"));
+            assert!(
+                matches!(err, ArtworkError::Decode(_)),
+                "{name} 应映射为 ArtworkError::Decode：{err:?}"
+            );
+        }
+
+        // 恰好等于上限的宽/高仍能正常解码（限额是「不超过」，不是「小于」）。
+        let edge_wide = rgba_png(image::RgbaImage::from_pixel(4096, 8, image::Rgba([200, 40, 40, 255])));
+        let edge_tall = rgba_png(image::RgbaImage::from_pixel(8, 4096, image::Rgba([40, 200, 40, 255])));
+        for png in [&edge_wide, &edge_tall] {
+            let art = decode(png, 32).expect("4096 边界应可解码");
+            assert_eq!((art.width, art.height), (32, 32));
+            assert!(art.is_consistent());
+        }
+    }
+
+    /// 限额 2/4：手工拼一个只有 PNG 签名 + IHDR（声称 100000×100000）+ 空 IDAT 的
+    /// 「解压炸弹」。按声明尺寸解码需要约 40 GB，限额必须在读像素前就拒绝它。
+    #[test]
+    fn png_header_claiming_huge_dimensions_is_rejected_before_allocating() {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc_input = Vec::from(*kind);
+            crc_input.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+            out
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA，无压缩/过滤/隔行
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        assert!(png.len() < 128, "夹具本身必须很小：{} 字节", png.len());
+
+        let err = decode(&png, 72).expect_err("声称 100000×100000 的 PNG 应被限额拒绝");
+        assert!(
+            matches!(err, ArtworkError::Decode(_)),
+            "应映射为 ArtworkError::Decode：{err:?}"
+        );
+    }
+
+    /// 限额 3/4：损坏/截断/伪造签名的字节一律返回 Decode，不 panic。
+    #[test]
+    fn corrupt_png_bytes_are_decode_error() {
+        let good = solid_png(64, 64, [10, 120, 220]);
+        let truncated = &good[..good.len() / 2];
+        let mut fake_sig = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        fake_sig.extend_from_slice(b"definitely not a png body");
+        for (name, bytes) in [("截断", truncated), ("签名+垃圾", fake_sig.as_slice()), ("空", &[][..])] {
+            let err = decode(bytes, 32).expect_err(&format!("{name} 应解码失败"));
+            assert!(
+                matches!(err, ArtworkError::Decode(_)),
+                "{name} 应映射为 ArtworkError::Decode：{err:?}"
+            );
+        }
+    }
+
+    /// 限额 4/4：透明 PNG 正常解码，输出仍是 RGBA8，alpha 原样保留；
+    /// 不得给透明像素铺 `#181818` 或任何不透明底色。
+    #[test]
+    fn transparent_png_keeps_rgba8_alpha_without_background_fill() {
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255])); // 不透明红
+        img.put_pixel(1, 0, image::Rgba([0, 255, 0, 128])); // 半透明绿
+        img.put_pixel(0, 1, image::Rgba([0, 0, 0, 0])); // 全透明
+        img.put_pixel(1, 1, image::Rgba([0, 0, 255, 0])); // 全透明（带 RGB 残留）
+        let png = rgba_png(img);
+        // 目标尺寸等于源尺寸：resize_exact 直接拷贝，可逐像素比对。
+        let art = decode(&png, 2).expect("透明 PNG 应能解码");
+        assert_eq!((art.width, art.height), (2, 2));
+        assert_eq!(art.rgba.len(), 2 * 2 * 4);
+        assert!(art.is_consistent());
+        assert_eq!(&art.rgba[0..4], &[255, 0, 0, 255], "不透明红应原样保留");
+        assert_eq!(&art.rgba[4..8], &[0, 255, 0, 128], "半透明像素的 alpha 应原样保留");
+        assert_eq!(&art.rgba[8..12], &[0, 0, 0, 0], "全透明像素不得被铺底");
+        assert_eq!(art.rgba[15], 0, "alpha=0 必须保留");
+        assert_ne!(&art.rgba[12..16], &[0x18, 0x18, 0x18, 255], "不得铺 #181818 不透明底");
+
+        // 放大路径：4×4 透明边框 + 2×2 不透明中心，放大到 8×8 后四角仍透明、中心不透明。
+        let mut framed = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        for y in 1..3 {
+            for x in 1..3 {
+                framed.put_pixel(x, y, image::Rgba([255, 128, 0, 255]));
+            }
+        }
+        let art = decode(&rgba_png(framed), 8).expect("带透明边框的 PNG 应能解码");
+        let alpha_at = |x: u32, y: u32| art.rgba[((y * 8 + x) * 4 + 3) as usize];
+        for (x, y) in [(0u32, 0u32), (7, 0), (0, 7), (7, 7)] {
+            assert_eq!(alpha_at(x, y), 0, "角点 ({x},{y}) 应保持透明");
+        }
+        assert_eq!(alpha_at(4, 4), 255, "中心应保持不透明");
+    }
+
+    /// 限额 5/4：小图/非正方形图仍按原逻辑「居中裁方 + Triangle 缩放」，不被限额误伤。
+    #[test]
+    fn tiny_non_square_png_is_still_center_cropped_and_scaled() {
+        // 5×3：左 2 列红、右 3 列蓝；居中裁方取 x∈[1,4)（1 列红 + 2 列蓝），再放大到 16×16。
+        let img = image::RgbImage::from_fn(5, 3, |x, _| {
+            if x < 2 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut png = Vec::new();
+        {
+            let dynimg = DynamicImage::ImageRgb8(img);
+            let mut cursor = std::io::Cursor::new(&mut png);
+            dynimg.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        }
+        let art = decode(&png, 16).expect("小图应能解码并放大");
+        assert_eq!((art.width, art.height), (16, 16));
+        assert_eq!(art.rgba.len(), 16 * 16 * 4);
+        assert!(art.is_consistent());
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let at = ((y * 16 + x) * 4) as usize;
+            [art.rgba[at], art.rgba[at + 1], art.rgba[at + 2], art.rgba[at + 3]]
+        };
+        let left = px(1, 8);
+        let right = px(14, 8);
+        assert!(left[0] > 200 && left[2] < 60, "裁方后左侧应偏红：{left:?}");
+        assert!(right[2] > 200 && right[0] < 60, "裁方后右侧应偏蓝：{right:?}");
+        assert_eq!(px(0, 0)[3], 255, "不透明 RGB 源图输出 alpha 应为 255");
     }
 
     /// 强调色：纯红图应该抽出偏红的颜色。

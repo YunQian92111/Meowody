@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 /// 当前配置版本。改字段语义时 +1，并在 [`Config::migrate`] 里补一步。
 ///
 /// v2：删除 `orientation` 字段（用户裁决「方向自动识别，不要让人瞎整」）。
-/// v3：新增外观可调项（A-6 用户裁决：歌词字号 / 图标避让开关 / seek 精度）。
+/// v3：新增外观可调项（A-6 用户裁决：歌词字号 / 图标避让开关；当时的 seek 精度项后已移除）。
 /// v4：批次 1 文本处理：新增署名/占位过滤与假名/括号隐藏开关。
 /// v5：批次 2 频谱样式与采样（六种样式、高度、灵敏度、采样率、相对增益、取色、采集源）。
 /// v6：批次 3 歌词文字层（逐字擦亮/柔和过渡/配色，居中与对齐）。
@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 /// v11：旧 `spectrum.style = "bottom_wave"` 读取时归并为默认的面积样式（`spectrum.enabled` 原值保留）。
 /// v12：批次 8 媒体条颜色与应用主题彻底解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比）。
 /// v13：设置窗口背景三档（玻璃 / 磨砂 / 不透明，默认磨砂；实时底图 Phase A）。
-pub const CONFIG_VERSION: u32 = 13;
+/// v14：SMTC 通用多会话目录的「播放来源」选择策略与白名单（默认自动、不过滤；v2.7.0 · S6）。
+pub const CONFIG_VERSION: u32 = 14;
 
 /// 歌词当前行字号的取值区间（Epx，按 96dpi 基准）。
 ///
@@ -1408,6 +1409,48 @@ impl Default for MediaBarConfig {
     }
 }
 
+/// 「播放来源」的自动选择模式（v14；通用 SMTC 会话，不含任何播放器专用语义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SourceSelectionMode {
+    /// 默认：优先正在播放的最近活动会话；否则保持当前或任选可用项。
+    #[default]
+    Automatic,
+    /// 最近加入目录的会话优先（不管是否正在播放）。
+    LatestSession,
+    /// 优先指定来源应用（归一化后的 `source_id`，如 `cloudmusic`）；无匹配时回退自动。
+    PreferredApplication { source_id: String },
+}
+
+/// 「播放来源」策略配置（v14 · S6）。
+///
+/// 白名单关闭（`whitelist_enabled = false`）时不过滤任何来源；开启时只允许
+/// `allowed_sources` 中的来源，空列表表示禁止全部来源。手选来源按归一化后的
+/// `source_id` 持久化，重启后匹配到该来源时自动恢复手选；切换选择模式或清除手选会写回 `None`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaSourcesConfig {
+    /// 自动选择模式。
+    pub selection: SourceSelectionMode,
+    /// 是否启用来源白名单。
+    pub whitelist_enabled: bool,
+    /// 白名单允许的来源（`source_id`，原始大小写也接受，比较时归一化）。
+    pub allowed_sources: Vec<String>,
+    /// 手选的来源（归一化后的 `source_id`）；`None` 表示按自动选择模式决定。
+    pub manual_source: Option<String>,
+}
+
+impl Default for MediaSourcesConfig {
+    fn default() -> Self {
+        Self {
+            selection: SourceSelectionMode::Automatic,
+            whitelist_enabled: false,
+            allowed_sources: Vec::new(),
+            manual_source: None,
+        }
+    }
+}
+
 /// 全部配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1451,6 +1494,8 @@ pub struct Config {
     pub media_bar: MediaBarConfig,
     /// 设置窗口背景档位（v13：玻璃 / 磨砂 / 不透明，默认磨砂）。
     pub settings_backdrop: SettingsBackdrop,
+    /// 播放来源选择策略与白名单（v14 · v2.7.0 S6）。
+    pub media_sources: MediaSourcesConfig,
 }
 
 /// 配置里没写 `version` 时的取值：**0**（见 [`Config::version`] 的说明）。
@@ -1474,6 +1519,7 @@ impl Default for Config {
             hotkeys: HotkeysConfig::default(),
             media_bar: MediaBarConfig::default(),
             settings_backdrop: SettingsBackdrop::default(),
+            media_sources: MediaSourcesConfig::default(),
         }
     }
 }
@@ -1560,7 +1606,7 @@ impl Config {
                 }
                 2 => {
                     // v2→v3：新增外观可调项。这些字段都带 `#[serde(default)]`，旧文件里
-                    // 缺失时会被补成默认值（歌词 19 / 避让开 / seek 10 秒），
+                    // 当前仍保留的项缺失时由 serde 补默认值（歌词 19 / 避让开），
                     // 这里只需记一笔让用户知道「新设置出现了，用的是默认值」。
                     steps.push("v2→v3：新增外观可调项（歌词字号、图标避让开关、seek 步长，均取默认值）".into());
                 }
@@ -1633,6 +1679,11 @@ impl Config {
                     // v12→v13：设置窗口背景三档（玻璃 / 磨砂 / 不透明）。旧文件缺字段时由
                     // serde 补默认值「磨砂」；其余设置一个都不动。
                     steps.push("v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".into());
+                }
+                13 => {
+                    // v13→v14：SMTC 多会话「播放来源」策略。旧文件缺字段时由 serde 补默认值
+                    // （自动选择、不过滤任何来源）；手选来源保存在 [media_sources].manual_source。
+                    steps.push("v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".into());
                 }
                 other => {
                     // 走到这里说明迁移表漏了一档：不静默跳过，明确记下来。
@@ -2553,7 +2604,7 @@ mod tests {
         assert!(!b.coexist_hint_shown);
 
         // 常量钉死：这些是设置窗口默认档位与迁移文案里写的数字。
-        assert_eq!(CONFIG_VERSION, 13);
+        assert_eq!(CONFIG_VERSION, 14);
         assert_eq!(BACKGROUND_STRENGTH_MIN_PERCENT, 0);
         assert_eq!(BACKGROUND_STRENGTH_MAX_PERCENT, 100);
         assert_eq!(BACKGROUND_STRENGTH_DEFAULT_PERCENT, 32);
@@ -2747,15 +2798,17 @@ mod tests {
         let want11 = "v10→v11：旧版第 7 频谱样式归并为默认面积样式（其余设置不变）";
         let want12 = "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）";
         let want13 = "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）";
-        assert_eq!(steps.len(), 6, "v7 差六档：{steps:?}");
+        let want14 = "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）";
+        assert_eq!(steps.len(), 7, "v7 差七档：{steps:?}");
         assert_eq!(steps[0], want);
         assert_eq!(steps[1], want9);
         assert_eq!(steps[2], want10);
         assert_eq!(steps[3], want11);
         assert_eq!(steps[4], want12);
         assert_eq!(steps[5], want13);
+        assert_eq!(steps[6], want14);
         assert_eq!(c.version, CONFIG_VERSION);
-        assert_eq!(c.version, 13);
+        assert_eq!(c.version, 14);
         // 迁移只改版本号与日志，不覆盖旧值。
         assert_eq!(c.theme, ThemeMode::Dark);
         assert_eq!(c.spectrum.band_count, 20);
@@ -2791,7 +2844,7 @@ mod tests {
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back, c, "背景设置必须能整份往返");
         assert_eq!(back.background, c.background);
-        assert_eq!(back.version, 13);
+        assert_eq!(back.version, CONFIG_VERSION);
 
         // 四档风格逐个往返（含默认档）。
         for style in BackgroundStyle::ALL {
@@ -2842,7 +2895,7 @@ mod tests {
         // 剩余开关默认：快捷键关、无歌词缓存开。
         assert!(!c.hotkeys.enabled);
         assert!(c.lyrics.cache_no_lyrics);
-        assert_eq!(CONFIG_VERSION, 13);
+        assert_eq!(CONFIG_VERSION, 14);
         assert_eq!(HotkeysConfig::default(), HotkeysConfig { enabled: false });
     }
 
@@ -2868,12 +2921,13 @@ mod tests {
                         "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）"
                             .to_string(),
                         "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
+                        "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
                     ]
                 );
             }
             _ => unreachable!(),
         }
-        assert_eq!(c.version, 13);
+        assert_eq!(c.version, 14);
         assert_eq!(c.theme, ThemeMode::Dark);
         assert!(c.lyrics.enabled);
     }
@@ -2888,7 +2942,7 @@ mod tests {
         assert!(!s.contains("cover_tint"), "已删除的染色开关不得再写回：{s}");
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back, c);
-        assert_eq!(back.version, 13);
+        assert_eq!(back.version, 14);
         // 缺字段的旧文件仍能读：按默认值补齐。
         let old: Config = toml::from_str("version = 8\n").unwrap();
         assert_eq!(old.hotkeys, HotkeysConfig::default());
@@ -3063,11 +3117,12 @@ bottom_wave = true
                     "v10→v11：旧版第 7 频谱样式归并为默认面积样式（其余设置不变）".to_string(),
                     "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）".to_string(),
                     "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
+                    "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
                 ]
             ),
             _ => unreachable!(),
         }
-        assert_eq!(c.version, 13);
+        assert_eq!(c.version, 14);
         assert_eq!(c.spectrum.style, SpectrumStyle::Area);
         assert!(c.spectrum.enabled);
         assert_eq!(c.spectrum.band_count, 24);
@@ -3120,6 +3175,7 @@ enabled = true
                     "v10→v11：旧版第 7 频谱样式归并为默认面积样式（其余设置不变）".to_string(),
                     "v11→v12：歌词页颜色与主题解耦（旧「跟随主题」颜色归并为白色，两层不透明度改为绝对百分比、缺省补 100%/80%，其余设置不变）".to_string(),
                     "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
+                    "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
                 ]
             ),
             _ => unreachable!(),
@@ -3148,7 +3204,8 @@ enabled = true
 
         // 首次写回：只多出 version、[media_bar] 两键、hover_time 与 settings_backdrop。
         let out = toml::to_string_pretty(&c).unwrap();
-        assert!(out.contains("version = 13"), "{out}");
+        assert!(out.contains("version = 14"), "{out}");
+        assert!(out.contains("[media_sources]"), "{out}");
         assert!(out.contains("settings_backdrop = \"frosted\""), "{out}");
         assert!(out.contains("[media_bar]"), "{out}");
         assert!(out.contains("scene = \"stillwater\""), "{out}");
@@ -3249,10 +3306,13 @@ enabled = true
             m,
             Migration::Upgraded {
                 from: 12,
-                steps: vec!["v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string()]
+                steps: vec![
+                    "v12→v13：新增设置窗口背景档位（玻璃 / 磨砂 / 不透明，默认磨砂）".to_string(),
+                    "v13→v14：新增播放来源选择策略与白名单（默认自动、不过滤任何来源）".to_string(),
+                ]
             }
         );
-        assert_eq!(c.version, 13);
+        assert_eq!(c.version, CONFIG_VERSION);
         assert_eq!(c.settings_backdrop, SettingsBackdrop::Opaque, "迁移不改旧值");
         assert_eq!(c.theme, ThemeMode::Dark);
         assert_eq!(c.migrate(), Migration::UpToDate);
@@ -3263,5 +3323,48 @@ enabled = true
         assert!(matches!(old.migrate(), Migration::Upgraded { from: 12, .. }));
         assert_eq!(old.version, CONFIG_VERSION);
         assert_eq!(old.theme, ThemeMode::Light);
+    }
+
+    // ---- v14：播放来源策略与白名单（v2.7.0 · S6）----
+
+    #[test]
+    fn v14_media_sources_defaults_parse_and_round_trip() {
+        let c = Config::default();
+        assert_eq!(c.media_sources.selection, SourceSelectionMode::Automatic);
+        assert!(!c.media_sources.whitelist_enabled, "默认不过滤任何来源");
+        assert!(c.media_sources.allowed_sources.is_empty());
+        assert!(c.media_sources.manual_source.is_none());
+
+        let mut c = Config::default();
+        c.media_sources.selection = SourceSelectionMode::LatestSession;
+        let s = toml::to_string_pretty(&c).unwrap();
+        assert!(s.contains("[media_sources]"), "{s}");
+        assert!(s.contains("latest_session"), "{s}");
+        let back: Config = toml::from_str(&s).unwrap();
+        assert_eq!(back, c, "最近会话模式必须能整份往返");
+
+        let mut c = Config::default();
+        c.media_sources.selection = SourceSelectionMode::PreferredApplication {
+            source_id: "spotify".into(),
+        };
+        c.media_sources.whitelist_enabled = true;
+        c.media_sources.allowed_sources = vec!["spotify".into(), "cloudmusic".into()];
+        c.media_sources.manual_source = Some("cloudmusic".into());
+        let s = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&s).unwrap();
+        assert_eq!(back, c, "偏好应用与白名单必须能整份往返");
+        assert!(back.media_sources.whitelist_enabled);
+        assert_eq!(back.media_sources.allowed_sources, vec!["spotify", "cloudmusic"]);
+        assert_eq!(back.media_sources.manual_source.as_deref(), Some("cloudmusic"));
+
+        // 缺字段的旧文件：按默认值补齐（自动、不过滤）。
+        let old: Config = toml::from_str("version = 13\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(old.media_sources, MediaSourcesConfig::default());
+        assert_eq!(old.version, 13);
+        let mut migrated = old;
+        assert!(matches!(migrated.migrate(), Migration::Upgraded { from: 13, .. }));
+        assert_eq!(migrated.version, CONFIG_VERSION);
+        assert_eq!(migrated.media_sources, MediaSourcesConfig::default());
+        assert!(migrated.validate().is_empty());
     }
 }

@@ -1,42 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 进度条与拖动 seek 的**纯逻辑**（AC-3.*）。
+//! 进度条显示与播放位置推算的**纯逻辑**。
 //!
-//! # 为什么这些逻辑必须在这里
-//!
-//! AC-NF6.1 要求「布局/DPI/旋转/间隙纯函数可测且不依赖真实任务栏」，
-//! AC-3.2/3.3/3.4/3.6 各自都有一个能脱离窗口单测的判定点。把它们放进 `meowody-core`
-//! 有三个直接好处：
-//!
-//! 1. 拖动的状态机（按下 → 移动 → 松手提交）**只提交一次 seek** 这件事可以纯断言，
-//!    不需要真的去点窗口（AC-3.2）；
-//! 2. 「500ms 内进度条与新位置一致」的容差判定可以喂假时间戳（AC-3.3）；
-//! 3. 「4 小时漂移 < 1 秒」可以用同一个函数跑 7200 次采样，不需要真等 4 小时（AC-3.4）。
-//!
-//! # 坐标系
-//!
-//! 全部是 **host 客户区的屏幕朝向坐标**，与 [`crate::layout::LayoutOutput`] 一致；
-//! 旋转在本层不参与——竖排任务栏时进度条的矩形本身就是「窄而长」的那个方向。
-//!
-//! # 拖动的两个硬约束
-//!
-//! - **松手才提交**：`begin`/`update` 只改本地比例，`finish` 才返回要提交的比例。
-//!   这是 AC-3.2「拖动过程中不因每帧提交 seek 造成播放器卡顿」的实现方式。
-//! - **拖动期间视觉跟手**：调用方在 `is_active()` 为真时应当用 [`DragTracker::fraction`]
-//!   而不是快照里的真实比例来画填充长度。
+//! 进度条只负责展示，不接受拖拽或点击跳转。本模块保留三态显示判定、
+//! 填充长度计算，以及「基准位置 + 单调时钟流逝」的位置推算，
+//! 全部可脱离窗口单测。
 
 use std::time::Duration;
-
-/// 进度环的**命中容差半宽**（Epx），保留给右键菜单的 seek 反算。
-///
-/// # v0.4：环不交互了，这个常量做什么
-///
-/// 直线进度条的抓取带删掉了（环只展示不交互，用户要求），但「贴着环边缘点」
-/// 这件事在**右键菜单 seek** 上仍然存在语义：菜单里「跳转到 X%」的落点容许
-/// ±`GRAB_BAND_HALF_EPX` 的偏差，否则会出现「点了 50% 落在 49.6%」的抖动。
-///
-/// 保留常量而不是删掉，是因为 v0.3 用它算过 AC-2.2 的可点尺寸，
-/// 那个数字（12 Epx 半宽 = 24 Epx 带）有真机依据。删掉等于把它的取值来源一起丢了。
-pub const GRAB_BAND_HALF_EPX: i32 = 12;
 
 /// 进度填充的最小可见长度（Px）：非零比例时至少画出 1 Px，否则看起来像是没进度。
 pub const MIN_VISIBLE_FILL_PX: i32 = 1;
@@ -45,21 +14,20 @@ pub const MIN_VISIBLE_FILL_PX: i32 = 1;
 ///
 /// # 为什么要三种而不是两种
 ///
-/// AC-3.6 只规定了「不支持 seek 就整体隐藏」。但网易云音乐实测**从不给
-/// 时间线**（`TimelineProperties` 全 0、`IsPlaybackPositionEnabled=false`），
-/// 于是 AC-3.6 生效、进度条整条消失——用户看到的是「播了多久完全不知道」。
+/// 网易云音乐实测**从不给时间线**（`TimelineProperties` 全 0），
+/// 如果只按「有总长才显示」处理，进度条会整条消失，用户就不知道播了多久。
 ///
 /// 用户裁决（方案 A）：「自建计时：没时长就显示一条『只显示已播时长』的填充条」。
 /// 因此多出中间态 [`Self::ElapsedOnly`]：有时长才画比例，没时长就画已播时长本身。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProgressDisplay {
-    /// 有会话 + 可 seek + 有总长 ⇒ 画完整进度条，可拖。
+    /// 有会话 + 有总长 ⇒ 画完整进度条。
     ///
     /// 默认值是它，但**默认值不会被直接用到**：调用方永远先过
     /// [`progress_display`] 判定。
     #[default]
     Full,
-    /// 有会话 + 播放中 + **无总长** ⇒ 只显示「已播多久」，不可拖（AC-3.6 的不可拖仍成立）。
+    /// 有会话 + 播放中 + **无总长** ⇒ 只显示「已播多久」。
     ElapsedOnly,
     /// 其余（无会话 / 暂停且无总长 / 无位置信息）⇒ 整条不画（AC-3.6 原文口径）。
     Hidden,
@@ -74,25 +42,14 @@ pub enum ProgressDisplay {
 /// 3. 无总长但播放中 ⇒ `ElapsedOnly`（用户裁决的方案 A）。
 /// 4. 其余 ⇒ `Hidden`。
 ///
-/// # AC-3.6 的偏离说明（必须留在代码里，否则后来的人会以为是 bug）
+/// # 为什么「有总长就显示」
 ///
-/// AC-3.6 原文：当前会话不支持 `TryChangePlaybackPositionAsync` 时进度条
-/// **整体隐藏**（不显示、不可拖、不置灰、不报错）。它的动机是不给用户一个
-/// 拖不动还误导人的假控件——这一点没错。
-///
-/// 但那个前提是「看不到真实进度」。现在网易云的**真实位置与总时长都能拿到**
+/// 网易云的**真实位置与总时长都能拿到**
 /// （位置来自 `cloudmusic.elog`，总长来自按 `songId` 查曲目详情），
 /// 再整条隐藏就等于「明明知道播到哪却不给看」。用户也明确要求
 /// 「把进度条匹配好」。
 ///
-/// 因此改为：**有总长就画**（真实比例、真实推进）。AC-3.6 真正要守的那条
-/// 「不可拖」由调用方叠加 `caps.can_seek` 守住
-/// （见 [`ProgressDisplay::is_draggable`] 与 `Session::handle_input`），
-/// 被放宽的只有「不显示」这一条。
-///
-/// **`can_seek` 不在本函数入参里**，因为它对「画不画」没有发言权了；
-/// 留着它做参数只会误导后人以为它参与判定。可拖性由调用方另外与
-/// `snapshot.caps.can_seek` 做与运算。
+/// 进度条现在只展示、不响应拖动，因此是否显示只看会话、总长与播放状态。
 pub fn progress_display(has_session: bool, playing: bool, has_duration: bool) -> ProgressDisplay {
     if !has_session {
         return ProgressDisplay::Hidden;
@@ -110,17 +67,6 @@ impl ProgressDisplay {
     /// 是否要画任何东西。
     pub const fn is_visible(self) -> bool {
         !matches!(self, Self::Hidden)
-    }
-
-    /// 是否可以拖动 seek。
-    ///
-    /// **AC-3.6 的「不可拖」由这里守住**：除了「有总长」之外还必须由调用方
-    /// 再叠加 `can_seek`（见 `Session::handle_input` 里传的是
-    /// `progress_display().is_draggable() && snapshot.caps.can_seek`）。
-    ///
-    /// `ElapsedOnly` 没有总长，拖了无处可去，一律不可拖。
-    pub const fn is_draggable(self) -> bool {
-        matches!(self, Self::Full)
     }
 }
 
@@ -163,15 +109,6 @@ pub fn fill_len(span_px: i32, f: f32) -> i32 {
     raw.clamp(0, span_px)
 }
 
-/// 比例 → 目标播放位置。`duration` 为 0 时返回 0（不产生非法 seek）。
-pub fn position_at_fraction(duration: Duration, f: f32) -> Duration {
-    if duration.is_zero() || !f.is_finite() {
-        return Duration::ZERO;
-    }
-    let f = f.clamp(0.0, 1.0) as f64;
-    Duration::from_secs_f64(duration.as_secs_f64() * f)
-}
-
 /// 由「基准位置 + 已流逝时间」推算当前位置（AC-3.4 的口径）。
 ///
 /// # 为什么不是「每帧 `+= 1/20` 秒」
@@ -189,123 +126,6 @@ pub fn position_from_base(base: Duration, elapsed: Duration, duration: Duration)
     }
 }
 
-/// 一次 seek 提交后的「是否真的生效」判定（AC-3.3 / AC-3.6 的兜底）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SeekVerification {
-    /// 我们要去的位置。
-    pub target: Duration,
-    /// 允许的误差（需求给的是 ±150 ms）。
-    pub tolerance: Duration,
-}
-
-impl SeekVerification {
-    /// AC-3.3 的容差：±150 ms。
-    pub const TOLERANCE: Duration = Duration::from_millis(150);
-
-    /// 新建一次校验（用默认容差）。
-    pub const fn new(target: Duration) -> Self {
-        Self {
-            target,
-            tolerance: Self::TOLERANCE,
-        }
-    }
-
-    /// 观测到的位置是否落在容差内。`observed` 与 `target` 的差取绝对值。
-    pub fn is_satisfied(&self, observed: Duration) -> bool {
-        let (a, b) = (observed.as_millis(), self.target.as_millis());
-        a.abs_diff(b) <= self.tolerance.as_millis()
-    }
-}
-
-/// 拖动状态机（AC-3.2）。
-///
-/// 不变式：`begin`/`update` 只改内部比例，**不产生任何提交**；只有 `finish` 返回
-/// `Some(fraction)`，调用方据此提交**一次** seek。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct DragTracker {
-    active: bool,
-    fraction: f32,
-    commits: u32,
-}
-
-impl DragTracker {
-    /// 把不可信的拖动比例净化成有限 `0..=1`（P2-25）。
-    ///
-    /// `f32::clamp(NaN)` 仍返回 `NaN`，原先 `begin`/`update` 接受 NaN，
-    /// 之后 `finish` 的 `f <= 0.0` 为假，直接提交 `Some(NaN)`。
-    fn sane_fraction(fraction: f32) -> f32 {
-        if fraction.is_finite() {
-            fraction.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-
-    /// 按下：进入拖动并立刻跟手到 `fraction`。
-    ///
-    /// 返回 `false` 表示此前已经在拖动（重复的按下被忽略，避免重复 begin 打乱基准）。
-    pub fn begin(&mut self, fraction: f32) -> bool {
-        if self.active {
-            return false;
-        }
-        self.active = true;
-        self.fraction = Self::sane_fraction(fraction);
-        true
-    }
-
-    /// 移动：只更新视觉比例。返回是否真的处于拖动中。
-    pub fn update(&mut self, fraction: f32) -> bool {
-        if !self.active {
-            return false;
-        }
-        self.fraction = Self::sane_fraction(fraction);
-        true
-    }
-
-    /// 松手：结束拖动并返回**唯一一次**要提交的比例。
-    ///
-    /// 没有在拖动时返回 `None`（不会误提交）。
-    pub fn finish(&mut self) -> Option<f32> {
-        if !self.active {
-            return None;
-        }
-        self.active = false;
-        let f = Self::sane_fraction(self.fraction);
-        self.commits = self.commits.saturating_add(1);
-        Some(f)
-    }
-
-    /// 取消（窗口失焦、捕获丢失、进度条被隐藏）：不提交，比例回到 0。
-    pub fn cancel(&mut self) {
-        self.active = false;
-        self.fraction = 0.0;
-    }
-
-    /// 是否正在拖动。
-    pub const fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// 当前视觉比例（拖动中调用方应当用它绘制）。
-    pub const fn fraction(&self) -> f32 {
-        self.fraction
-    }
-
-    /// 累计提交次数（测试用来断言「只提交一次」）。
-    pub const fn commits(&self) -> u32 {
-        self.commits
-    }
-}
-
-/// 想画出来的进度：拖动中优先用拖动比例，否则用快照比例（AC-3.2 的「视觉跟手」）。
-pub fn displayed_fraction(dragging: bool, drag_fraction: f32, snapshot_fraction: f32) -> f32 {
-    if dragging {
-        drag_fraction.clamp(0.0, 1.0)
-    } else {
-        snapshot_fraction.clamp(0.0, 1.0)
-    }
-}
-
 /// 播放位置的推进器：**基准 + 单调时钟流逝**（AC-3.4 的实现核心）。
 ///
 /// # 为什么不用 `std::time::Instant`
@@ -318,7 +138,7 @@ pub fn displayed_fraction(dragging: bool, drag_fraction: f32, snapshot_fraction:
 ///
 /// # 状态更新规则（照搬 `SmtcListener.MergeFrom` 的判定）
 ///
-/// - 换歌 / 拖动 / 单曲重播 → 以新观测为基准重新计时；
+/// - 换歌 / 单曲重播 / 播放器上报位置变化 → 以新观测为基准重新计时；
 /// - 同一首歌且观测值没变 → **不重置基准**（否则每次轮询都把基准打回原值，进度会退）；
 /// - 观测到有效时间线时，把「上报时刻」与「当前时刻」的差补进基准（播放器上报有延迟）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -406,18 +226,6 @@ impl PositionTracker {
         true
     }
 
-    /// 拖动/seek 提交后立刻把基准挪到目标位置（AC-3.3：500ms 内要与新位置一致）。
-    ///
-    /// 不等播放器回报——回报要跨进程、可能被延迟几百毫秒，等它就会让进度条先跳回去再跳过来。
-    pub fn seek_to(&mut self, target: Duration, tick: Duration, playing: bool) {
-        self.base = target;
-        self.base_tick = tick;
-        self.running = playing;
-        self.last_raw = target;
-        self.last_raw_tick = tick;
-        self.primed = true;
-    }
-
     /// 暂停/恢复时保持视觉位置连续（不引入跳变）。
     pub fn set_playing(&mut self, tick: Duration, playing: bool) {
         if !self.primed || self.running == playing {
@@ -495,103 +303,6 @@ mod tests {
         assert_eq!(fill_len(0, 0.5), 0);
         assert_eq!(fill_len(3, 0.34), 1);
         assert_eq!(fill_len(300, f32::NAN), 0);
-    }
-
-    #[test]
-    fn position_at_fraction_is_safe() {
-        assert_eq!(position_at_fraction(Duration::ZERO, 0.5), Duration::ZERO);
-        assert_eq!(
-            position_at_fraction(Duration::from_secs(100), 0.25),
-            Duration::from_secs(25)
-        );
-        assert_eq!(
-            position_at_fraction(Duration::from_secs(100), 5.0),
-            Duration::from_secs(100)
-        );
-        assert_eq!(position_at_fraction(Duration::from_secs(100), f32::NAN), Duration::ZERO);
-    }
-
-    /// AC-3.2 的核心：拖动全过程只提交一次，且中途不产生提交。
-    #[test]
-    fn ac_3_2_drag_commits_exactly_once_on_release() {
-        let mut d = DragTracker::default();
-        assert!(!d.is_active());
-        assert_eq!(d.finish(), None, "没在拖动时松手不得提交");
-
-        assert!(d.begin(0.2));
-        for f in [0.25, 0.3, 0.45, 0.5, 0.62, 0.7] {
-            assert!(d.update(f), "拖动中 update 必须生效");
-            assert_eq!(d.commits(), 0, "拖动过程中绝不允许提交 seek");
-        }
-        assert!((d.fraction() - 0.7).abs() < 1e-6);
-
-        let committed = d.finish().expect("松手必须提交");
-        assert!((committed - 0.7).abs() < 1e-6);
-        assert_eq!(d.commits(), 1, "整段拖动只提交一次");
-        assert!(!d.is_active());
-
-        // 再松一次不会重复提交
-        assert_eq!(d.finish(), None);
-        assert_eq!(d.commits(), 1);
-    }
-
-    /// 重复 begin 不得打乱基准。
-    #[test]
-    fn ac_3_2_repeated_begin_is_ignored() {
-        let mut d = DragTracker::default();
-        assert!(d.begin(0.1));
-        d.update(0.6);
-        assert!(!d.begin(0.9), "拖动中的第二次 begin 必须被忽略");
-        assert!((d.fraction() - 0.6).abs() < 1e-6, "基准不能被第二次 begin 覆盖");
-        assert!((d.finish().unwrap() - 0.6).abs() < 1e-6);
-    }
-
-    /// 捕获丢失/进度条被隐藏时必须取消，且取消不提交。
-    #[test]
-    fn cancel_never_commits() {
-        let mut d = DragTracker::default();
-        d.begin(0.3);
-        d.update(0.8);
-        d.cancel();
-        assert!(!d.is_active());
-        assert_eq!(d.fraction(), 0.0);
-        assert_eq!(d.finish(), None, "取消后松手不得提交");
-        assert_eq!(d.commits(), 0);
-    }
-
-    /// 拖到最左端（比例 0）是合法意图，必须提交 0 而不是被当成「没拖」。
-    #[test]
-    fn drag_to_zero_still_commits() {
-        let mut d = DragTracker::default();
-        d.begin(0.5);
-        d.update(0.0);
-        assert_eq!(d.finish(), Some(0.0));
-        assert_eq!(d.commits(), 1);
-    }
-
-    /// AC-3.2「拖动过程中视觉跟手」：拖动中必须用拖动比例，不是快照比例。
-    #[test]
-    fn displayed_fraction_follows_drag() {
-        assert!((displayed_fraction(true, 0.8, 0.2) - 0.8).abs() < 1e-6);
-        assert!((displayed_fraction(false, 0.8, 0.2) - 0.2).abs() < 1e-6);
-        // 非法输入被夹住
-        assert_eq!(displayed_fraction(true, 5.0, 0.2), 1.0);
-        assert_eq!(displayed_fraction(true, -1.0, 0.2), 0.0);
-    }
-
-    /// AC-3.3：seek 后 500 ms 内位置与新播放位置一致（容差 ±150 ms）。
-    #[test]
-    fn ac_3_3_seek_verification_tolerance() {
-        let v = SeekVerification::new(Duration::from_millis(30_000));
-        assert!(v.is_satisfied(Duration::from_millis(30_000)));
-        assert!(v.is_satisfied(Duration::from_millis(30_150)));
-        assert!(v.is_satisfied(Duration::from_millis(29_850)));
-        assert!(!v.is_satisfied(Duration::from_millis(30_200)));
-        assert!(!v.is_satisfied(Duration::from_millis(29_700)));
-        // 0 位置也能正确判定（abs_diff 而不是饱和减法）
-        let v0 = SeekVerification::new(Duration::ZERO);
-        assert!(v0.is_satisfied(Duration::from_millis(100)));
-        assert!(!v0.is_satisfied(Duration::from_millis(200)));
     }
 
     /// AC-3.4：4 小时漂移 < 1 秒。
@@ -689,7 +400,7 @@ mod tests {
         assert_eq!(t.position_at(ms(5_000)), ms(5_000));
     }
 
-    /// 观测值变了（拖动/切歌）必须重置基准。
+    /// 观测值变了（切歌或播放器上报位置变化）必须重置基准。
     #[test]
     fn changed_observation_resets_base() {
         let mut t = PositionTracker::new();
@@ -730,23 +441,6 @@ mod tests {
         let mut t = PositionTracker::new();
         t.observe_with_latency(ms(1_000), ms(300), ms(400), false);
         assert_eq!(t.position_at(ms(900)), ms(1_000));
-    }
-
-    /// AC-3.3：seek 提交后立刻把基准挪到目标，不等播放器回报。
-    #[test]
-    fn seek_to_moves_base_immediately() {
-        let mut t = PositionTracker::new();
-        t.observe(ms(5_000), ms(0), true);
-        assert_eq!(t.position_at(ms(1_000)), ms(6_000));
-
-        t.seek_to(ms(120_000), ms(1_000), true);
-        // 目标位置立刻生效，500ms 后应在 120.5 秒（容差 ±150ms 内）
-        assert_eq!(t.position_at(ms(1_000)), ms(120_000));
-        let after = t.position_at(ms(1_500));
-        assert!(
-            SeekVerification::new(ms(120_500)).is_satisfied(after),
-            "after={after:?}"
-        );
     }
 
     /// 暂停/恢复要保持视觉连续，不能跳变。
@@ -811,16 +505,10 @@ mod tests {
     fn progress_display_matrix() {
         use ProgressDisplay::{ElapsedOnly, Full, Hidden};
 
-        // 有会话 + 有总长 ⇒ 完整进度条（无论能不能 seek）
+        // 有会话 + 有总长 ⇒ 完整进度条
         assert_eq!(progress_display(true, true, true), Full);
         assert_eq!(progress_display(true, false, true), Full, "暂停时也要显示长度");
-        // **这是对 AC-3.6 的有意偏离**：能拿到真实位置与总长时就该画出来，
-        // 只是拖不动。理由见 `progress_display` 的文档注释。
-        assert_eq!(
-            progress_display(true, true, true),
-            Full,
-            "有真实总长就要显示（可拖性另由 is_draggable + can_seek 决定）"
-        );
+        assert_eq!(progress_display(true, true, true), Full, "有真实总长就要显示");
 
         // 有会话 + 播放中 + 无总长 ⇒ **新增的降级态**（网易云场景）
         assert_eq!(progress_display(true, true, false), ElapsedOnly);
@@ -837,23 +525,13 @@ mod tests {
                     Hidden,
                     "无会话时不该显示进度条 (playing={playing} dur={has_duration})"
                 );
-                // 有无 seek 能力都不改变「无会话 ⇒ 隐藏」这条
-                assert_eq!(progress_display(false, playing, has_duration), Hidden);
             }
         }
     }
 
-    /// 只有 `Full` 可拖。降级态没有总长，拖了也无处可去。
-    ///
-    /// **注意**：`Full` 只说明「有总长可画」，`can_seek` 不在这个枚举里。
-    /// 会话层必须再叠加一次 `caps.can_seek` 才允许拖动——
-    /// 那是 AC-3.6「不可拖」的落点。
+    /// 进度条只展示，不提供拖动或点击跳转。
     #[test]
-    fn only_full_progress_is_draggable() {
-        assert!(ProgressDisplay::Full.is_draggable());
-        assert!(!ProgressDisplay::ElapsedOnly.is_draggable(), "无总长不可拖");
-        assert!(!ProgressDisplay::Hidden.is_draggable());
-
+    fn progress_display_visibility() {
         assert!(ProgressDisplay::Full.is_visible());
         assert!(
             ProgressDisplay::ElapsedOnly.is_visible(),

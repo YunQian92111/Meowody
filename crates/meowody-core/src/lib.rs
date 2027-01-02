@@ -14,9 +14,9 @@
 //! | [`layout`] | `compute_layout` 四向布局 | §5.4、AC-3.1、AC-3.5、AC-4.4、AC-6.2、AC-6.3、AC-8.3、AC-MD3.1 |
 //! | [`strip`] | `strip_start` 间隙计算（移植自 `mgvs/winstats`，MIT） | §8.4 |
 //! | [`sizing`] | host 长边推导、避让档位表、升降死区 | AC-8.1、AC-8.2、AC-8.3、AC-8.4 |
-//! | [`progress`] | 进度比例、拖动状态机、seek 容差、时钟外推 | AC-3.2、AC-3.3、AC-3.4 |
+//! | [`progress`] | 进度比例、三态显示判定、位置推算与时钟外推 | AC-3.2、AC-3.3、AC-3.4 |
 //! | [`input`] | 鼠标点 → 界面元素的命中映射 | AC-2.1、AC-2.2、AC-3.2 |
-//! | [`interaction`] | 鼠标事件流 → 界面动作（拖动只提交一次 seek） | AC-2.1、AC-2.4、AC-3.2、AC-3.6 |
+//! | [`interaction`] | 鼠标事件流 → 界面动作（播放控制与封面点按；进度条只读） | AC-2.1、AC-2.4、AC-3.6 |
 //! | [`config`] | 配置结构、默认值、取值范围、迁移与校验 | §8.7、AC-4.7、AC-6.5、AC-NF7.4、AC-MD2.4 |
 //!
 //! **全项目只有这里能做 DPI 换算**。任何其它模块自己写 `* dpi / 96` 都算缺陷（§3）。
@@ -58,12 +58,12 @@ pub use config::{
     LYRIC_BOX_WIDTH_MIN_EPX, LYRIC_CUR_EPX_DEFAULT, LYRIC_CUR_EPX_MAX, LYRIC_CUR_EPX_MIN, LYRIC_EDGE_FADE_MAX_EPX,
     LYRIC_EDGE_FADE_MIN_EPX, LYRIC_NEXT_DELTA_EPX, LyricAlignment, LyricColorPreset, LyricMotionDuration,
     LyricSpacingPreset, LyricsConfig, LyricsKaraokeConfig, LyricsLayoutConfig, LyricsMotionConfig, LyricsSpacingConfig,
-    LyricsTextConfig, MediaBarConfig, MediaBarScene, Migration, NEXT_LINE_OFFSET_MAX_EPX, NEXT_LINE_OFFSET_MIN_EPX,
-    SPECTRUM_HEIGHT_DEFAULT_PERCENT, SPECTRUM_HEIGHT_MAX_PERCENT, SPECTRUM_HEIGHT_MIN_PERCENT,
-    SPECTRUM_LYRICS_GAP_MAX_EPX, SPECTRUM_LYRICS_GAP_MIN_EPX, SPECTRUM_SAMPLE_HZ_DEFAULT, SPECTRUM_SAMPLE_HZ_MAX,
-    SPECTRUM_SAMPLE_HZ_MIN, SPECTRUM_SENSITIVITY_DEFAULT_PERCENT, SPECTRUM_SENSITIVITY_MAX_PERCENT,
-    SPECTRUM_SENSITIVITY_MIN_PERCENT, SettingsBackdrop, SpectrumCaptureSource, SpectrumColorSource, SpectrumConfig,
-    SpectrumStyle, ThemeMode,
+    LyricsTextConfig, MediaBarConfig, MediaBarScene, MediaSourcesConfig, Migration, NEXT_LINE_OFFSET_MAX_EPX,
+    NEXT_LINE_OFFSET_MIN_EPX, SPECTRUM_HEIGHT_DEFAULT_PERCENT, SPECTRUM_HEIGHT_MAX_PERCENT,
+    SPECTRUM_HEIGHT_MIN_PERCENT, SPECTRUM_LYRICS_GAP_MAX_EPX, SPECTRUM_LYRICS_GAP_MIN_EPX, SPECTRUM_SAMPLE_HZ_DEFAULT,
+    SPECTRUM_SAMPLE_HZ_MAX, SPECTRUM_SAMPLE_HZ_MIN, SPECTRUM_SENSITIVITY_DEFAULT_PERCENT,
+    SPECTRUM_SENSITIVITY_MAX_PERCENT, SPECTRUM_SENSITIVITY_MIN_PERCENT, SettingsBackdrop, SourceSelectionMode,
+    SpectrumCaptureSource, SpectrumColorSource, SpectrumConfig, SpectrumStyle, ThemeMode,
 };
 pub use cover_palette::{
     CoverPalette, FALLBACK_ACCENT, FALLBACK_MAIN, cover_palette, cover_palette_from_rgba, extract_cover_palette,
@@ -85,8 +85,7 @@ pub use layout::{
     lyric_font_px, lyric_font_px_from,
 };
 pub use progress::{
-    DragTracker, ELAPSED_WINDOW_SECS, GRAB_BAND_HALF_EPX, MIN_VISIBLE_FILL_PX, PositionTracker, ProgressDisplay,
-    SeekVerification, displayed_fraction, elapsed_fraction, fill_len, fraction, position_at_fraction,
+    ELAPSED_WINDOW_SECS, MIN_VISIBLE_FILL_PX, PositionTracker, ProgressDisplay, elapsed_fraction, fill_len, fraction,
     position_from_base, progress_display,
 };
 pub use sizing::{

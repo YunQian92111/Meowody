@@ -57,7 +57,8 @@ pub use instance::{MUTEX_NAME, SingleInstance, SingleInstanceError};
 pub use layered::{LayeredSurface, PresentError};
 pub use menu_theme::apply_menu_theme;
 pub use settings::{
-    SaveState, SettingsAction, SettingsError, SettingsShared, SettingsUiMeta, SettingsWindow, about_text,
+    MediaSourcesUiMeta, SaveState, SettingsAction, SettingsError, SettingsShared, SettingsUiMeta, SettingsWindow,
+    SourceUiCandidate, about_text,
 };
 pub use system::{
     integrity_level_label, is_dark_theme, is_high_contrast, open_folder, show_fatal_error, show_info,

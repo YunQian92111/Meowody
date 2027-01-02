@@ -22,4 +22,5 @@ image = { workspace = true }
 crossbeam-channel = { workspace = true }
 windows-future = { workspace = true }
 tracing = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }

@@ -108,6 +108,34 @@ impl SaveState {
 /// 设置窗口在控件事件里调 [`SettingsShared::update`]，只改内存 + 置脏标记。
 /// **写盘不在 UI 线程做**：`toml` 序列化 + 文件 IO 可能几十毫秒，
 /// 那是渲染节拍的预算（AC-NF1.1）。
+/// 设置页「播放来源」的一个当前候选（由会话层从 SMTC 快照生成）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourceUiCandidate {
+    pub key: String,
+    pub source_id: String,
+    pub source_app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub recovering: bool,
+    /// 当前白名单策略是否允许该来源。
+    pub allowed: bool,
+    /// 当前会话是否正选中它。
+    pub selected: bool,
+}
+
+/// 设置页「播放来源」的实时只读状态（候选列表与手选状态）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaSourcesUiMeta {
+    pub candidates: Vec<SourceUiCandidate>,
+    pub selected_key: Option<String>,
+    pub manual: bool,
+    /// 已持久化的手选目标（归一化后的 `source_id`）。
+    pub manual_source: Option<String>,
+    /// 手选目标已配置但当前没有可用（未被白名单拦下）的匹配来源。
+    pub waiting_manual: bool,
+}
+
 /// v2.1 U11：Rust 下发给设置页的真实 meta（方向 / 动效 / 高对比 / 热键状态）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsUiMeta {
@@ -120,6 +148,8 @@ pub struct SettingsUiMeta {
     /// v2.1 B3：快捷键页真实注册状态（已注册数 / 固定热键总数）。
     pub hotkeys_registered: u8,
     pub hotkeys_total: u8,
+    /// S6：播放来源页的当前候选与手选状态。
+    pub media_sources: MediaSourcesUiMeta,
 }
 
 impl Default for SettingsUiMeta {
@@ -133,6 +163,7 @@ impl Default for SettingsUiMeta {
             hotkey_status: "已关闭（默认关闭）".to_string(),
             hotkeys_registered: 0,
             hotkeys_total: 5,
+            media_sources: MediaSourcesUiMeta::default(),
         }
     }
 }
@@ -2975,9 +3006,8 @@ unsafe fn handle_control_event(hwnd: HWND, id: i32, code: u32, _ctl: HWND) {
             let on = is_checked(hwnd, ID_CACHE_NO_LYRICS);
             shared.update(|c| c.lyrics.cache_no_lyrics = on);
         }
-        // A-6 四个可调项：只改 Config 字段并置脏，会话层 take_dirty 后应用。
-        // seek 步长改了要同步右键菜单文字 —— 那一步在会话层 apply_settings 做
-        // （菜单属于 tray，不属于设置窗口）。
+        // A-6 外观可调项：只改 Config 字段并置脏，会话层 take_dirty 后应用。
+        // 原 seek 步长项已随进度条拖拽/点击跳转能力一并移除。
         ID_LYRIC_FONT if code == CBN_SELCHANGE => {
             if let Some(i) = combo_index(hwnd, ID_LYRIC_FONT) {
                 let ep = combo_value(i, LYRIC_CUR_EPX_MIN, LYRIC_CUR_EPX_MAX);

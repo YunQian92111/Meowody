@@ -267,8 +267,8 @@ pub(crate) const MENU_W: f32 = 296.0;
 pub(crate) const MENU_H: f32 = 258.0;
 /// 托盘菜单逻辑宽度（v2.2 §7.1：296px）。
 pub(crate) const TRAY_MENU_W: f32 = 296.0;
-/// 托盘菜单逻辑高度（v2.2 §7.3：6+36+13+34+13+34+34+13+34+34+13+34+6=304px）。
-pub(crate) const TRAY_MENU_H: f32 = 304.0;
+/// 托盘菜单逻辑高度（6+36+13+34+13+34+13+34+34+13+34+6=270px；5 个入口行）。
+pub(crate) const TRAY_MENU_H: f32 = 270.0;
 /// 窗口左侧留白（投影）。
 pub(crate) const OFF_X: f32 = 40.0;
 /// 窗口上侧留白（投影）。
@@ -333,8 +333,8 @@ pub(crate) struct Layout {
     pub menu_h: i32,
     pub off_x: i32,
     pub off_y: i32,
-    /// 托盘 6 个入口行（逻辑坐标；仅托盘菜单 `compute_tray` 使用）。
-    pub tray_rows: [FRect; 6],
+    /// 托盘 5 个入口行（逻辑坐标；仅托盘菜单 `compute_tray` 使用）。
+    pub tray_rows: [FRect; 5],
     /// 托盘 4 条分隔线（逻辑坐标；仅 `MenuKind::Tray` 使用）。
     pub tray_dividers: [FRect; 4],
     /// 封面（v2.2：46×46，圆角 9）。
@@ -360,6 +360,8 @@ pub(crate) struct Layout {
     pub rows: [FRect; 3],
     /// 6 个互不重叠的命中热区（与视觉 34px 行同矩形；按钮为 88×34）。
     pub hits: [FRect; 6],
+    /// 托盘 5 个入口的命中热区（与 `tray_rows` 同矩形）。
+    pub tray_hits: [FRect; 5],
 }
 
 impl Layout {
@@ -409,7 +411,7 @@ impl Layout {
             menu_h,
             off_x,
             off_y,
-            tray_rows: [FRect::default(); 6],
+            tray_rows: [FRect::default(); 5],
             tray_dividers: [FRect::default(); 4],
             cover: FRect {
                 x: 14.0,
@@ -450,6 +452,7 @@ impl Layout {
             buttons,
             rows,
             hits,
+            tray_hits: [FRect::default(); 5],
         }
     }
 
@@ -482,8 +485,8 @@ impl Layout {
             menu_h,
             off_x,
             off_y,
-            tray_rows: [row(55.0), row(102.0), row(136.0), row(183.0), row(217.0), row(264.0)],
-            tray_dividers: [div(48.0), div(95.0), div(176.0), div(257.0)],
+            tray_rows: [row(55.0), row(102.0), row(149.0), row(183.0), row(230.0)],
+            tray_dividers: [div(48.0), div(95.0), div(142.0), div(223.0)],
             cover: FRect::default(),
             cover_r_inner: 0.0,
             #[cfg(test)]
@@ -496,7 +499,8 @@ impl Layout {
             dividers: [FRect::default(); 1],
             buttons: [FRect::default(); 3],
             rows: [FRect::default(); 3],
-            hits: [row(55.0), row(102.0), row(136.0), row(183.0), row(217.0), row(264.0)],
+            tray_hits: [row(55.0), row(102.0), row(149.0), row(183.0), row(230.0)],
+            hits: [FRect::default(); 6],
         }
     }
 }
@@ -1876,9 +1880,9 @@ mod tests {
                 );
             }
         }
-        // 托盘：304 总高、6 行 34 高，4 条分隔线；头部 36 + 可选行 34。
+        // 托盘：270 总高、5 行 34 高，4 条分隔线；头部 36 + 可选行 34。
         let t = Layout::compute_tray(96);
-        assert_eq!((t.menu_w, t.menu_h), (296, 304));
+        assert_eq!((t.menu_w, t.menu_h), (296, 270));
         assert_eq!(
             t.tray_rows,
             [
@@ -1896,7 +1900,7 @@ mod tests {
                 },
                 FRect {
                     x: 6.0,
-                    y: 136.0,
+                    y: 149.0,
                     w: 284.0,
                     h: 34.0
                 },
@@ -1908,13 +1912,7 @@ mod tests {
                 },
                 FRect {
                     x: 6.0,
-                    y: 217.0,
-                    w: 284.0,
-                    h: 34.0
-                },
-                FRect {
-                    x: 6.0,
-                    y: 264.0,
+                    y: 230.0,
                     w: 284.0,
                     h: 34.0
                 },
@@ -1937,21 +1935,21 @@ mod tests {
                 },
                 FRect {
                     x: 16.0,
-                    y: 176.0,
+                    y: 142.0,
                     w: 264.0,
                     h: 1.0
                 },
                 FRect {
                     x: 16.0,
-                    y: 257.0,
+                    y: 223.0,
                     w: 264.0,
                     h: 1.0
                 },
             ]
         );
-        assert_eq!(t.menu_h as f32 - (t.tray_rows[5].y + t.tray_rows[5].h), 6.0);
-        for i in 0..6 {
-            assert_eq!(t.hits[i], t.tray_rows[i]);
+        assert_eq!(t.menu_h as f32 - (t.tray_rows[4].y + t.tray_rows[4].h), 6.0);
+        for i in 0..5 {
+            assert_eq!(t.tray_hits[i], t.tray_rows[i]);
         }
     }
 

@@ -2,29 +2,29 @@
 
 Meowody 是一个面向 Windows 11 的任务栏音乐媒体条：把正在播放的歌曲信息、封面、歌词和实时音频频谱直接显示在 Windows 任务栏中，并提供一个独立的设置窗口。
 
-> 当前版本：**v2.6.2**（2027-01-02）
+> 当前版本：**v2.7.0**（2027-01-02）
 > 许可证：[GNU General Public License v3.0 only](LICENSE)
 > 平台：Windows 11 x64
 
-**下载与获取**：[下载安装包（Meowody-2.6.2-setup.exe）](https://github.com/YunQian92111/Meowody/releases/download/v2.6.2/Meowody-2.6.2-setup.exe) · [独立可执行文件](https://github.com/YunQian92111/Meowody/releases/download/v2.6.2/meowody.exe) · [SHA256 校验值](https://github.com/YunQian92111/Meowody/releases/download/v2.6.2/SHA256SUMS.txt) · [全部版本](https://github.com/YunQian92111/Meowody/releases)
+**下载与获取**：[下载安装包（Meowody-2.7.0-setup.exe）](https://github.com/YunQian92111/Meowody/releases/download/v2.7.0/Meowody-2.7.0-setup.exe) · [独立可执行文件](https://github.com/YunQian92111/Meowody/releases/download/v2.7.0/meowody.exe) · [SHA256 校验值](https://github.com/YunQian92111/Meowody/releases/download/v2.7.0/SHA256SUMS.txt) · [全部版本](https://github.com/YunQian92111/Meowody/releases)
 
 ## 下载与获取
 
 | 文件 | 说明 | 下载 |
 | --- | --- | --- |
-| `Meowody-2.6.2-setup.exe` | Inno Setup 安装包（推荐）；安装目录随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\` 与每个依赖的许可证文件 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.6.2/Meowody-2.6.2-setup.exe) |
-| `meowody.exe` | 独立可执行文件，无需安装 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.6.2/meowody.exe) |
-| `SHA256SUMS.txt` | 上述两个文件的 SHA256 校验值 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.6.2/SHA256SUMS.txt) |
+| `Meowody-2.7.0-setup.exe` | Inno Setup 安装包（推荐）；安装目录随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\` 与每个依赖的许可证文件 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.7.0/Meowody-2.7.0-setup.exe) |
+| `meowody.exe` | 独立可执行文件，无需安装 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.7.0/meowody.exe) |
+| `SHA256SUMS.txt` | 上述两个文件的 SHA256 校验值 | [下载](https://github.com/YunQian92111/Meowody/releases/download/v2.7.0/SHA256SUMS.txt) |
 
-- [v2.6.2 Release 页面](https://github.com/YunQian92111/Meowody/releases/tag/v2.6.2) ｜ [最新版本](https://github.com/YunQian92111/Meowody/releases/latest) ｜ [全部历史版本](https://github.com/YunQian92111/Meowody/releases)
+- [v2.7.0 Release 页面](https://github.com/YunQian92111/Meowody/releases/tag/v2.7.0) ｜ [最新版本](https://github.com/YunQian92111/Meowody/releases/latest) ｜ [全部历史版本](https://github.com/YunQian92111/Meowody/releases)
 - 安装前请确认系统为 **Windows 11（64 位）**，具体要求见下方「系统要求」。也可按「构建」章节从源码自行编译。
 
 ## 功能
 
-- **任务栏媒体条**：跟随系统任务栏显示歌曲标题、艺术家、封面与播放进度，适配多显示器与不同任务栏停靠方向。
+- **任务栏媒体条**：跟随系统任务栏显示歌曲标题、艺术家、封面与播放进度，适配多显示器与不同任务栏停靠方向；播放进度仅用于展示，不支持点击或拖拽跳转，避免误触改变播放位置。
 - **逐字歌词**：支持 LRC 与 QRC 歌词解析，提供整行/逐字高亮、换行与滚动动画。
 - **实时频谱**：通过 WASAPI loopback 捕获系统正在播放的音频，计算并绘制实时频谱。
-- **系统媒体会话**：通过 Windows SMTC（System Media Transport Controls）读取当前媒体信息与播放状态。
+- **系统媒体会话**：通过独立的 SMTC 工作子进程读取当前媒体信息、播放状态与时间线；子进程异常退出时由主进程退避重启并在连续失败时熔断，不拖垮任务栏界面。设置窗口的「播放来源」页可查看并选择多个可见媒体会话，支持自动、最近打开、优先指定应用、手选与来源白名单；手选来源与策略会保存在本地配置中，重启后仍然生效。
 - **歌词检索**：支持在线歌词搜索、匹配与本地缓存（目前仅适配网易云音乐，其他音乐软件尚未适配；歌词资源版权归原权利人所有）。
 - **外观与设置**：浅色 / 深色 / 自动主题，透明、磨砂与玻璃质感外观；独立设置窗口（基于 WebView2）。
 - **隐私友好**：无遥测、无自动更新、无远程配置；需要的网络访问仅用于歌词检索。
@@ -67,7 +67,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 -Clean
 ISCC.exe installer\meowody.iss
 ```
 
-安装包输出到 `dist\Meowody-2.6.2-setup.exe`。安装目录中会随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\`（标准许可证全文）以及 `THIRD-PARTY-LICENSES\`（每个依赖包随附的许可证/声明文件与 `INDEX.md`）。不想自行构建的话，可直接使用上方「下载与获取」中已编译好的发布文件。
+安装包输出到 `dist\Meowody-2.7.0-setup.exe`。安装目录中会随附 `LICENSE`、`COPYRIGHT`、`THIRD-PARTY-NOTICES.md`、`LICENSES\`（标准许可证全文）以及 `THIRD-PARTY-LICENSES\`（每个依赖包随附的许可证/声明文件与 `INDEX.md`）。不想自行构建的话，可直接使用上方「下载与获取」中已编译好的发布文件。
 
 ## 项目结构
 
@@ -97,7 +97,7 @@ Meowody 以 **GNU General Public License v3.0 only** 发布，SPDX 标识为 `GP
 
 ## 第三方与致谢
 
-- **特别致谢 [AF-Desktop](https://github.com/af-desktop/AF-Desktop) 及其作者 AmorFate**：感谢 AF-Desktop 与旧版 AF Media Bar 在任务栏媒体条交互与界面设计上给予 Meowody 的启发，以及 AmorFate 的开源分享。AF-Desktop 的 Rust 版本采用 GPL-3.0-only；Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。
+- **特别致谢 [AF-Desktop](https://github.com/af-desktop/AF-Desktop) 及其作者 AmorFate**：感谢 AF-Desktop 与旧版 AF Media Bar 在任务栏媒体条交互与界面设计上给予 Meowody 的启发，以及 AmorFate 的开源分享。AF-Desktop 的 Rust 版本采用 GPL-3.0-only；自 v2.7.0 起，Meowody 在 SMTC 子进程隔离、恢复策略、命名管道安全校验、封面限额与通用多会话来源目录等部分复用了 AF-Desktop commit `4551aff` 的代码（GPL-3.0-only，版权归 AmorFate 及贡献者），相关源文件保留 SPDX 标识与“改编自”来源注释，具体清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。
 - 歌词解析与 QRC 解密实现参考/移植自 Lyricify-Lyrics-Helper（Apache-2.0）。
 - 其余 Rust 依赖及其许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与 [LICENSES](LICENSES)。
 
