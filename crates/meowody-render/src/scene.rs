@@ -350,6 +350,45 @@ impl Scene {
         self.vertices.push(GpuVertex::textured(br, c, [1.0, 1.0]));
     }
 
+    /// 封面贴图的「整体提亮」版本：在 `tint` 基础上把直通 RGB 乘一个提亮系数。
+    ///
+    /// 悬停反馈用它代替「叠一层白色圆角矩形」：
+    /// - 真封面是不透明圆角贴图，采样 RGB 乘 `boost` 即整张封面轻微提亮；
+    /// - 透明底占位图只有图形像素有非零 RGB/alpha，透明区域采样为 0，
+    ///   所以提亮只作用在图形本身，不会在图标四周糊出一个方块；
+    /// - 纹理 alpha 不变，圆角/抗锯齿边缘形状保持原样。
+    ///
+    /// `boost` 夹到 `0.0..=2.0`，非有限值按 `1.0`；`boost == 1.0` 与
+    /// [`Self::push_image_f32`] 等价。顶点色按预乘口径写入（RGB 乘 `boost`、alpha 不变），
+    /// 着色器反预乘后正好得到 `tint.rgb * boost`。
+    pub fn push_image_boost_f32(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, tint: Rgba8, boost: f32) {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+            || x1 <= x0
+            || y1 <= y0
+            || tint.a == 0
+        {
+            return;
+        }
+        let b = if boost.is_finite() { boost.clamp(0.0, 2.0) } else { 1.0 };
+        let mut c = premultiplied_f32(tint);
+        c[0] *= b;
+        c[1] *= b;
+        c[2] *= b;
+
+        let tl = self.to_ndc(x0, y0);
+        let tr = self.to_ndc(x1, y0);
+        let bl = self.to_ndc(x0, y1);
+        let br = self.to_ndc(x1, y1);
+
+        self.vertices.push(GpuVertex::textured(tl, c, [0.0, 0.0]));
+        self.vertices.push(GpuVertex::textured(bl, c, [0.0, 1.0]));
+        self.vertices.push(GpuVertex::textured(tr, c, [1.0, 0.0]));
+
+        self.vertices.push(GpuVertex::textured(tr, c, [1.0, 0.0]));
+        self.vertices.push(GpuVertex::textured(bl, c, [0.0, 1.0]));
+        self.vertices.push(GpuVertex::textured(br, c, [1.0, 1.0]));
+    }
+
     /// 记录当前场景末尾位置，供 [`Self::scale_alpha_since`] 做图层整体透明度交叉。
     pub fn mark(&self) -> SceneMark {
         SceneMark {
@@ -1599,6 +1638,42 @@ mod image_tests {
         let mut s = Scene::new(48, 360);
         s.push_image(Rect::from_xywh(0, 0, 0, 48), Rgba8::rgba(255, 255, 255, 255));
         assert!(s.is_empty(), "零宽矩形不该产生顶点");
+    }
+
+    /// 提亮版本：RGB 乘系数、alpha 不变，模式与 UV 仍与普通贴图一致。
+    #[test]
+    fn push_image_boost_scales_rgb_but_keeps_alpha() {
+        let mut s = Scene::new(48, 48);
+        s.push_image_boost_f32(0.0, 0.0, 48.0, 48.0, Rgba8::WHITE, 1.1);
+        assert_eq!(s.vertices.len(), 6);
+        for v in &s.vertices {
+            assert_eq!(v.mode, 1.0, "仍是封面贴图模式");
+            assert!((v.color[3] - 1.0).abs() < 1e-6, "alpha 不变：{:?}", v.color);
+            for ch in 0..3 {
+                assert!((v.color[ch] - 1.1).abs() < 1e-5, "RGB 应乘 1.1：{:?}", v.color);
+            }
+        }
+        // 半透明 tint：预乘色 rgb 乘 boost、alpha 保持原值
+        let mut s2 = Scene::new(48, 48);
+        s2.push_image_boost_f32(0.0, 0.0, 48.0, 48.0, Rgba8::rgba(255, 255, 255, 128), 1.1);
+        let a = 128.0 / 255.0;
+        for v in &s2.vertices {
+            assert!((v.color[3] - a).abs() < 1e-6);
+            assert!((v.color[0] - a * 1.1).abs() < 1e-5, "{:?}", v.color);
+        }
+    }
+
+    #[test]
+    fn push_image_boost_clamps_boost_and_rejects_bad_geometry() {
+        let mut s = Scene::new(48, 48);
+        s.push_image_boost_f32(0.0, 0.0, 48.0, 48.0, Rgba8::WHITE, 9.0);
+        assert!((s.vertices[0].color[0] - 2.0).abs() < 1e-6, "boost 上限 2.0");
+        let mut s2 = Scene::new(48, 48);
+        s2.push_image_boost_f32(0.0, 0.0, 48.0, 48.0, Rgba8::WHITE, f32::NAN);
+        assert!((s2.vertices[0].color[0] - 1.0).abs() < 1e-6, "NaN 按 1.0");
+        let mut s3 = Scene::new(48, 48);
+        s3.push_image_boost_f32(0.0, 0.0, 0.0, 48.0, Rgba8::WHITE, 1.1);
+        assert!(s3.is_empty(), "空矩形不产生顶点");
     }
 }
 

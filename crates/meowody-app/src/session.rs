@@ -36,8 +36,8 @@ use meowody_core::backdrop::{ToneGate, background_visible};
 use meowody_core::config::BackgroundMaterial;
 use meowody_core::{
     Config, HitMap, HitTarget, Interaction, LayoutInput, LayoutOutput, LyricsSpacingConfig, Orientation, Rect,
-    SpectrumCaptureSource, SpectrumConfig, TaskbarEdge, ThemeMode, UiAction, appearance::HoverPalette,
-    compute_layout_with_report, host_len_px, px_from_epx,
+    SpectrumCaptureSource, SpectrumConfig, TaskbarEdge, ThemeMode, UiAction, compute_layout_with_report, host_len_px,
+    px_from_epx,
 };
 use meowody_lyrics::{LyricsBundle, LyricsRequest, LyricsWorker};
 use meowody_media::{
@@ -1376,13 +1376,17 @@ impl Session {
     /// `ThemeMode::Auto` 跟系统（`SystemUsesLightTheme`，也就是任务栏的深浅），
     /// 强制档位不看系统。M9 之前一律 `Theme::DARK`。
     fn theme_for_config(&self) -> Theme {
+        Theme::for_dark(self.effective_dark())
+    }
+
+    /// 当前实际生效的深浅色：Auto 跟系统任务栏深浅，强制档位按配置。
+    fn effective_dark(&self) -> bool {
         let cfg = self.settings.config();
-        let dark = match cfg.theme {
+        match cfg.theme {
             ThemeMode::Auto => self.is_dark,
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
-        };
-        Theme::for_dark(dark)
+        }
     }
 
     /// 当前布局结果。
@@ -3121,13 +3125,16 @@ impl Session {
     ///
     /// 占位图按当前封面的 Px 边长生成，DPI 或方向变化时由 `cover_key` 的
     /// 尺寸位自动触发重传（`placeholder_fingerprint` 里含边长）。
+    /// 透明底单色图形随当前深浅主题换色（深色任务栏浅银白、浅色任务栏深墨灰），
+    /// 主题位同样编进 `cover_key`，切主题时自动重传。
     fn show_cover_placeholder(&mut self) {
         let edge = self.artwork_edge_px();
-        let key = placeholder_fingerprint(edge);
+        let dark = self.effective_dark();
+        let key = placeholder_fingerprint(edge, dark);
         if key == self.cover_key {
             return;
         }
-        let ph = meowody_media::artwork::placeholder(edge);
+        let ph = meowody_media::artwork::placeholder(edge, dark);
         if ph.is_consistent() {
             self.commit_cover(&ph, key);
         }
@@ -4472,9 +4479,6 @@ impl Session {
             let lit = resolve_lyric_karaoke_colors(&lyrics_config.karaoke).lit;
             [lit.r, lit.g, lit.b]
         };
-        // hover 反馈同样要先拷出来（下面 `scene` 已经可变借用了 `self.scene`）。
-        // hover 底板只由主题前景色派生（与旧默认 `cover_tint = false` 时逐字节一致）。
-        let hover_fx = hover_feedback(theme, self.interaction.hover());
         // P1-6：遮罩浓度必须先拷出来（下面 `scene` 可变借用了 `self.scene`）。
         let scrim_alpha = self.scrim.alpha();
         // P1-10：动效档同样先拷出来（`draw_bars` 要读，下面 `scene` 已可变借用）。
@@ -4485,7 +4489,7 @@ impl Session {
         let hover_rotation_deg = self.placement.layout.rotation_deg;
         let hover_host_w = self.frame.width as i32;
         let hover_host_h = self.frame.height as i32;
-        // 批次 5：媒体条美化（封面柔光 / 悬停上浮与内高光）——状态先拷成快照。
+        // 批次 5：媒体条美化（封面柔光 / 悬停上浮与轻微提亮）——状态先拷成快照。
         // 场景只剩静水：绘制几何直接用基础布局（原静水分支，逐字节不变）。
         let media_bar = self.applied_config.media_bar;
         // v2.1 §2.1 单一生效真源：先算 EffectiveRule，后续自动柔罩/字号/过渡消费它。
@@ -4509,8 +4513,8 @@ impl Session {
         let cover_base = cover_draw_rect(l.cover, dpi, &lyrics_config);
         let reduced_motion = motion_tier != meowody_core::appearance::MotionTier::Full;
         let hover_progress = self.cover_hover.clamp(0.0, 1.0);
-        // 悬停上浮 1 Epx：只动绘制矩形（贴图 / scrim / 高光），布局、命中区与命中底板不动；
-        // 减少动效时不浮动（即时高光仍保留）。
+        // 悬停上浮 1 Epx：只动绘制矩形（贴图 / scrim），布局与命中区不动；
+        // 减少动效时不浮动（即时提亮仍保留）。
         // v2.1 B4 §3.5：`cover_lift` 改为 f32（不再 .round() 提前量化），贴图/遮罩用浮点矩形绘制。
         let cover_lift = if !reduced_motion && hover_progress > 0.0 {
             hover_progress * px_from_epx(1, dpi) as f32
@@ -4618,7 +4622,15 @@ impl Session {
         // 命中测试不受影响：点封面切歌暂停靠的是 hitmap 里的 Cover 命中区，
         // 与绘制方式无关（见 `handle_input` / `ring_click_toggles_playback` 系列测试）。
         // 批次 5 + v2.1 B4 §3.5：悬停上浮 1 Epx 用浮点矩形绘制（不再提前取整成整数像素）。
-        scene.push_image_f32(cover_x0, cover_y0, cover_x1, cover_y1, tint);
+        // 悬停反馈 = 上浮 + 贴图整体轻微提亮（只乘采样 RGB，透明底占位图的透明区域不受影响）。
+        scene.push_image_boost_f32(
+            cover_x0,
+            cover_y0,
+            cover_x1,
+            cover_y1,
+            tint,
+            cover_hover_boost(hover_progress),
+        );
 
         // v2.1 B4 §3.5：封面基础按压反馈 —— 按下即在封面贴图上叠黑 α≈26/255 的均匀压暗层。
         // 按下瞬间 `cover_press=1`（Reduced 也是同一静态压暗）；松开 Full τ≈40ms 指数恢复。
@@ -4654,12 +4666,6 @@ impl Session {
                 radius,
                 theme.surface.with_alpha(scrim_alpha),
             );
-        }
-
-        // 批次 5：封面悬停内高光（顶边亮线 + 顶部渐隐 + 左右内缘竖条 + 底边细线），
-        // 随 hover 进度淡入，画在封面 / scrim 之上、频谱与歌词之下；纯视觉，不拦输入。
-        if hover_progress > 0.0 {
-            push_cover_hover_sheen(scene, cover_draw, hover_progress, self.placement.dpi);
         }
 
         // v2.2 L0：柔罩矩形只并入「本帧实际可见」的下一行（净化后为空 / 海报缺歌手不算）。
@@ -4755,10 +4761,6 @@ impl Session {
                 hover_host_h,
             );
         }
-
-        // hover 底板（UI 美化 P0-1）：**画在最后**，一层与前景同色的 7.5% 淡色。
-        // 画在下面会被封面贴图/频谱柱盖住，等于没画。
-        push_hover_plate(scene, l, hover_fx);
     }
 
     /// 打印诊断信息（AC-NF5.1）。
@@ -5376,8 +5378,8 @@ fn artwork_fingerprint(a: &meowody_media::Artwork) -> u64 {
 ///
 /// 边长为 0（还没布局）时也返回非零，因为 `0` 是「没有封面纹理」的哨兵，
 /// 那种状态下 `set_cover(None)` 会回落到 1×1 白图（此时不画封面，符合预期）。
-fn placeholder_fingerprint(edge: u32) -> u64 {
-    0xFFFF_0000_0000_0000 | u64::from(edge.min(0xFFFF))
+fn placeholder_fingerprint(edge: u32, dark: bool) -> u64 {
+    0xFFFF_0000_0000_0000 | (u64::from(dark) << 16) | u64::from(edge.min(0xFFFF))
 }
 
 /// 应用图标封面的指纹：**AUMID + 封面边长**。
@@ -5761,132 +5763,6 @@ fn should_draw_lyrics(lyrics_enabled: bool) -> bool {
     lyrics_enabled
 }
 
-/// hover 反馈（UI 美化 P0-1）。
-///
-/// # 为什么只有封面与频谱有反馈
-///
-/// v0.4 删掉了控制区三个按钮，剩下能交互的只有「封面（= 播放/暂停键）」与「频谱」。
-/// 歌词是文本，hover 高亮会干扰阅读，所以不给反馈。
-///
-/// # 底板为什么画在元素**之上**
-///
-/// 画在下面会被封面贴图/频谱柱完全盖住，等于没画；画在上面才是「整块微微提亮」。
-/// 颜色由 [`HoverPalette::from_foreground`] 从**已解析的前景**派生，
-/// 不叠固定白色（浅色任务栏上叠白直接看不见）。
-///
-/// v2.1 U12：旧进度环已随 2026-12-14 用户裁决删除（媒体条不再有环/直线进度条），
-/// 原来只给环提 alpha 的 `ring_alpha_full` 死字段一并清理，此处只保留悬停底板。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HoverFeedback {
-    /// 悬停底板：`(落在哪个元素上, 颜色)`。
-    plate: Option<(HitTarget, Rgba8)>,
-}
-
-/// hover 底板只由主题前景色派生（`HoverPalette::from_foreground`）；
-/// 封面取色染色已删除，行为与旧默认 `cover_tint = false` 时逐字节一致。
-fn hover_feedback(theme: Theme, hover: Option<HitTarget>) -> HoverFeedback {
-    let palette = HoverPalette::from_foreground(theme.text_primary.into());
-    let plate = match hover {
-        Some(t @ (HitTarget::Cover | HitTarget::Spectrum)) => Some((t, palette.plate.into())),
-        _ => None,
-    };
-    HoverFeedback { plate }
-}
-
-/// 底板该画在哪个矩形上（封面整块含环 / 频谱）。
-fn hover_plate_rect(target: HitTarget, l: LayoutOutput) -> Rect {
-    match target {
-        HitTarget::Cover => l.cover,
-        HitTarget::Spectrum => l.spectrum,
-        _ => Rect::ZERO,
-    }
-}
-
-/// 把 hover 底板推进场景（画在**最后**，盖在封面/频谱之上）。
-fn push_hover_plate(scene: &mut Scene, l: LayoutOutput, fx: HoverFeedback) {
-    if let Some((target, plate)) = fx.plate {
-        let r = hover_plate_rect(target, l);
-        if r.w > 0 && r.h > 0 {
-            scene.push_rect(r.x, r.y, r.w, r.h, plate);
-        }
-    }
-}
-
-/// 预乘白色（封面悬停内高光用）：RGB 与 alpha 同值，符合 `Scene` 的预乘混合口径。
-fn premul_white(alpha: f32) -> [f32; 4] {
-    let a = alpha.clamp(0.0, 1.0);
-    [a, a, a, a]
-}
-
-/// 水平渐变的白色三角带：左端 → 中点 → 右端（线性），三段 alpha 由 `alphas` 依次给出。
-fn push_white_h_grad(scene: &mut Scene, x0: f32, x1: f32, y0: f32, y1: f32, alphas: [f32; 3]) {
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let xm = (x0 + x1) * 0.5;
-    let [a_left, a_mid, a_right] = alphas;
-    let l = premul_white(a_left);
-    let m = premul_white(a_mid);
-    let r = premul_white(a_right);
-    scene.push_triangle_f32_premul((x0, y0), (xm, y0), (xm, y1), [l, m, m]);
-    scene.push_triangle_f32_premul((x0, y0), (xm, y1), (x0, y1), [l, m, l]);
-    scene.push_triangle_f32_premul((xm, y0), (x1, y0), (x1, y1), [m, r, r]);
-    scene.push_triangle_f32_premul((xm, y0), (x1, y1), (xm, y1), [m, r, m]);
-}
-
-/// 垂直渐变的白色矩形：上端 `a_top` → 下端 `a_bot`。
-fn push_white_v_grad(scene: &mut Scene, x0: f32, x1: f32, y0: f32, y1: f32, a_top: f32, a_bot: f32) {
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let t = premul_white(a_top);
-    let b = premul_white(a_bot);
-    scene.push_triangle_f32_premul((x0, y0), (x1, y0), (x1, y1), [t, t, b]);
-    scene.push_triangle_f32_premul((x0, y0), (x1, y1), (x0, y1), [t, b, b]);
-}
-
-/// 批次 5：封面悬停内高光（不改变圆角方形、不旋转、不画进度环）。
-///
-/// 全部是贴在封面绘制矩形**内侧**的白色预乘渐变，强度随 `hover`（0..=1）淡入：
-/// 1. 顶边 1 Epx 亮线（两端随圆角收进，中间最亮）；
-/// 2. 顶部约 6 Epx 的柔和渐隐（模拟从上方打下来的边缘光）；
-/// 3. 左右内缘 1 Epx 竖条（上亮下暗）；
-/// 4. 底边 1 Epx 细线（很淡，只用来把底缘收住）。
-fn push_cover_hover_sheen(scene: &mut Scene, rect: Rect, hover: f32, dpi: u32) {
-    let h = hover.clamp(0.0, 1.0);
-    if h <= 0.0 || rect.w < 8 || rect.h < 8 {
-        return;
-    }
-    let d = dpi.max(1) as f32;
-    let epx = |v: f32| -> f32 { v * d / 96.0 };
-    let x = rect.x as f32;
-    let y = rect.y as f32;
-    let w = rect.w as f32;
-    let hh = rect.h as f32;
-    let radius = (rect.w.min(rect.h) as f32 * meowody_core::appearance::COVER_CORNER_RATIO).round();
-    let line = epx(1.0).max(1.0);
-    let inset = (radius * 0.55).min(w * 0.25);
-    let x0 = x + inset;
-    let x1 = x + w - inset;
-    // 顶边亮线：中间亮、两端隐入圆角。
-    push_white_h_grad(scene, x0, x1, y, y + line, [0.0, 0.55 * h, 0.0]);
-    // 顶部渐隐 sheen（线下方 6 Epx 内）。
-    let sheen_h = (epx(6.0)).min(hh * 0.35);
-    if sheen_h > line {
-        let grow = inset * 0.4;
-        push_white_v_grad(scene, x0 + grow, x1 - grow, y + line, y + sheen_h, 0.20 * h, 0.0);
-    }
-    // 左右内缘竖条（避开圆角区域）。
-    let vy0 = y + inset;
-    let vy1 = y + hh - inset;
-    if vy1 > vy0 + line * 2.0 {
-        push_white_v_grad(scene, x, x + line, vy0, vy1, 0.30 * h, 0.06 * h);
-        push_white_v_grad(scene, x + w - line, x + w, vy0, vy1, 0.30 * h, 0.06 * h);
-    }
-    // 底边细线（很淡）。
-    push_white_h_grad(scene, x0, x1, y + hh - line, y + hh, [0.0, 0.12 * h, 0.0]);
-}
-
 /// 「音频采集要不要开着」（`poll_spectrum` 每 20 Hz 用它决定 `set_active`）。
 ///
 /// # 为什么这个函数必须存在
@@ -5917,6 +5793,16 @@ const COVER_HOVER_IN_MS: f32 = 140.0;
 const COVER_HOVER_OUT_MS: f32 = 180.0;
 /// 封面 hover 缓动收敛阈值（低于它就精确落到目标并停止出帧）。
 const COVER_HOVER_SETTLE: f32 = 0.008;
+/// 封面 hover 时的整体提亮幅度（10%）：只乘封面贴图的采样 RGB，不叠底板、不画边框线。
+const COVER_HOVER_BRIGHTEN: f32 = 0.10;
+
+/// 封面 hover 提亮系数：`hover = 0` ⇒ `1.0`（原图），`hover = 1` ⇒ `1 + COVER_HOVER_BRIGHTEN`。
+///
+/// 非有限或越界输入按 `0..=1` 夹取，保证不会把贴图压暗或无限放大。
+fn cover_hover_boost(hover: f32) -> f32 {
+    let h = if hover.is_finite() { hover.clamp(0.0, 1.0) } else { 0.0 };
+    1.0 + COVER_HOVER_BRIGHTEN * h
+}
 /// v2.1 B4 §3.5：按下封面时叠在封面贴图上的均匀压暗 alpha（黑 α≈26/255，深浅封面通吃）。
 const COVER_PRESS_DIM_ALPHA: f32 = 26.0;
 /// v2.1 B4 §3.5：松开后的指数恢复时间常数（ms；20Hz 下 3–4 帧收敛到 0）。
@@ -12520,101 +12406,43 @@ mod tests {
         );
     }
 
-    // ---- hover 反馈（UI 美化 P0-1）----
+    // ---- hover 反馈：只保留封面的轻微提亮，频谱与其余区域一律无反馈 ----
 
-    /// **封面 hover**：底板落在封面上（v2.1 U12：进度环已删，只剩底板）。
+    /// **悬停反馈接线锁**：封面走贴图提亮（不叠底板、不画内框线），
+    /// 频谱 / 歌词 / 背景悬停不产生任何额外图元；生产代码不得残留旧底板或内框线。
     #[test]
-    fn hover_on_cover_gives_plate_and_full_ring() {
-        let fx = hover_feedback(meowody_render::Theme::DARK, Some(HitTarget::Cover));
-        let (target, _) = fx.plate.expect("封面 hover 必须有底板");
-        assert_eq!(target, HitTarget::Cover);
-    }
-
-    /// **频谱 hover**：有底板（落在频谱上）。
-    #[test]
-    fn hover_on_spectrum_gives_plate_but_leaves_ring_alone() {
-        let fx = hover_feedback(meowody_render::Theme::DARK, Some(HitTarget::Spectrum));
-        let (target, _) = fx.plate.expect("频谱 hover 必须有底板");
-        assert_eq!(target, HitTarget::Spectrum);
-    }
-
-    /// **歌词 / 背景 / 移出**：一律没有反馈。
-    ///
-    /// 歌词是文本，hover 高亮会干扰阅读；背景与移出更不该画任何东西
-    /// （鼠标移出后留一块残留底色是这条测试要挡的）。
-    #[test]
-    fn hover_on_text_or_background_gives_nothing() {
-        for hover in [
+    fn hover_feedback_only_brightens_cover_and_spectrum_does_nothing() {
+        let src = include_str!("session.rs");
+        let prod = &src[..src.find("mod tests").unwrap_or(src.len())];
+        assert!(
+            prod.contains("scene.push_image_boost_f32(") && prod.contains("cover_hover_boost(hover_progress)"),
+            "封面悬停必须走贴图轻微提亮"
+        );
+        for gone in [
+            "push_cover_hover_sheen",
+            "push_hover_plate",
+            "hover_feedback",
+            "hover_plate_rect",
+            "HoverFeedback",
+            "HoverPalette",
+        ] {
+            assert!(
+                !prod.contains(gone),
+                "旧悬停反馈残留（{gone}）—— 频谱/背景悬停必须无任何反馈"
+            );
+        }
+        // 封面 hover 只由封面命中驱动；频谱命中不触发任何 hover 进度。
+        assert_eq!(cover_hover_target(Some(HitTarget::Cover)), 1.0);
+        for target in [
+            Some(HitTarget::Spectrum),
             Some(HitTarget::LyricsCurrent),
             Some(HitTarget::LyricsNext),
             Some(HitTarget::Background),
             Some(HitTarget::Outside),
             None,
         ] {
-            let fx = hover_feedback(meowody_render::Theme::DARK, hover);
-            assert!(fx.plate.is_none(), "{hover:?} 不该有底板");
+            assert_eq!(cover_hover_target(target), 0.0, "{target:?} 不应触发封面提亮");
         }
-    }
-
-    /// **底板颜色必须是前景同色 + 固定 alpha**（不叠固定白色）。
-    #[test]
-    fn hover_plate_is_foreground_hue_with_fixed_alpha() {
-        for theme in [meowody_render::Theme::DARK, meowody_render::Theme::LIGHT] {
-            let fx = hover_feedback(theme, Some(HitTarget::Cover));
-            let (_, plate) = fx.plate.expect("封面 hover 必须有底板");
-            assert_eq!(
-                (plate.r, plate.g, plate.b),
-                (theme.text_primary.r, theme.text_primary.g, theme.text_primary.b),
-                "底板必须与前景同色"
-            );
-            assert_eq!(plate.a, meowody_core::appearance::HOVER_PLATE_ALPHA);
-            assert!(plate.a > 0, "alpha 为 0 等于没画");
-        }
-    }
-
-    /// **底板矩形**：封面取 `l.cover`（含环），频谱取 `l.spectrum`，其余为零矩形。
-    #[test]
-    fn hover_plate_rect_follows_the_target() {
-        let (l, _) = compute_layout_with_report(&LayoutInput {
-            lyric_cur_epx: meowody_core::LYRIC_CUR_EPX,
-            lyric_next_epx: meowody_core::LYRIC_NEXT_EPX,
-            edge: TaskbarEdge::Left,
-            dpi: 96,
-            host_len_px: 480,
-            host_thickness_px: 48,
-            lyrics_visible: true,
-            spacing: Default::default(),
-        });
-        assert_eq!(hover_plate_rect(HitTarget::Cover, l), l.cover);
-        assert_eq!(hover_plate_rect(HitTarget::Spectrum, l), l.spectrum);
-        assert_eq!(hover_plate_rect(HitTarget::Background, l), Rect::ZERO);
-        assert_eq!(hover_plate_rect(HitTarget::LyricsCurrent, l), Rect::ZERO);
-    }
-
-    /// **接线**：底板真的进了场景（顶点数增加）；没有 hover 时一个顶点都不许加。
-    #[test]
-    fn push_hover_plate_adds_geometry_only_when_hovering() {
-        let (l, _) = compute_layout_with_report(&LayoutInput {
-            lyric_cur_epx: meowody_core::LYRIC_CUR_EPX,
-            lyric_next_epx: meowody_core::LYRIC_NEXT_EPX,
-            edge: TaskbarEdge::Left,
-            dpi: 96,
-            host_len_px: 480,
-            host_thickness_px: 48,
-            lyrics_visible: true,
-            spacing: Default::default(),
-        });
-        let theme = meowody_render::Theme::DARK;
-
-        let mut scene = Scene::new(48, 480);
-        let before = scene.vertices.len();
-        push_hover_plate(&mut scene, l, hover_feedback(theme, Some(HitTarget::Cover)));
-        assert!(scene.vertices.len() > before, "封面 hover 必须真的推底板几何");
-
-        let mut scene2 = Scene::new(48, 480);
-        let before2 = scene2.vertices.len();
-        push_hover_plate(&mut scene2, l, hover_feedback(theme, None));
-        assert_eq!(scene2.vertices.len(), before2, "没有 hover 时不许加任何几何");
     }
 
     /// **羽化必须真的产生中间色**，而不是整字跳变（UI 美化：逐字动画）。
@@ -13999,11 +13827,13 @@ mod tests {
             };
             let real = artwork_fingerprint(&a);
             for edge in [1u32, 48, 72, 96, 144] {
-                assert_ne!(
-                    real,
-                    placeholder_fingerprint(edge),
-                    "{w}x{h} 的全零图与 {edge} px 占位图 key 撞车了"
-                );
+                for dark in [false, true] {
+                    assert_ne!(
+                        real,
+                        placeholder_fingerprint(edge, dark),
+                        "{w}x{h} 的全零图与 {edge} px 占位图 key 撞车了"
+                    );
+                }
             }
         }
     }
@@ -14216,14 +14046,16 @@ mod tests {
         for edge in [1u32, 48, 72, 96, 144] {
             for aumid in ["electron.app.douyin", "bilibili", "com.bilibili.desktop"] {
                 let icon = app_icon_fingerprint(aumid, edge);
-                let ph = placeholder_fingerprint(edge);
-                assert_ne!(icon, ph, "{aumid} @ {edge}px 的图标指纹撞上了占位图");
+                for dark in [false, true] {
+                    let ph = placeholder_fingerprint(edge, dark);
+                    assert_ne!(icon, ph, "{aumid} @ {edge}px 的图标指纹撞上了占位图");
+                    assert_eq!(ph >> 48, 0xFFFF, "占位图指纹的高 16 位必须是 0xFFFF");
+                }
                 assert_eq!(
                     icon >> 48,
                     0xFFFE,
                     "图标指纹的高 16 位必须是 0xFFFE（占位图是 0xFFFF）—— 结构上不撞"
                 );
-                assert_eq!(ph >> 48, 0xFFFF, "占位图指纹的高 16 位必须是 0xFFFF");
             }
         }
     }
@@ -14305,37 +14137,48 @@ mod tests {
     /// 占位图 key 随边长变化（DPI / 方向切换后必须重传）。
     #[test]
     fn placeholder_fingerprint_varies_with_edge() {
-        assert_ne!(placeholder_fingerprint(48), placeholder_fingerprint(72));
-        assert_ne!(placeholder_fingerprint(48), placeholder_fingerprint(96));
+        assert_ne!(placeholder_fingerprint(48, true), placeholder_fingerprint(72, true));
+        assert_ne!(placeholder_fingerprint(48, false), placeholder_fingerprint(96, false));
+    }
+
+    /// 占位图 key 随深浅主题变化（切深浅色必须重传对应那套颜色的占位图）。
+    #[test]
+    fn placeholder_fingerprint_varies_with_theme() {
+        assert_ne!(placeholder_fingerprint(48, true), placeholder_fingerprint(48, false));
+        assert!(is_placeholder_cover_key(placeholder_fingerprint(48, false)));
     }
 
     /// 占位图 key 永远非零（`0` 是「纹理还没建出来」的哨兵）。
     #[test]
     fn placeholder_fingerprint_is_never_zero() {
         for edge in [0u32, 1, 48, 0xFFFF, 0x1_0000] {
-            assert_ne!(placeholder_fingerprint(edge), 0, "edge={edge} 的 key 不能是 0");
+            for dark in [false, true] {
+                assert_ne!(
+                    placeholder_fingerprint(edge, dark),
+                    0,
+                    "edge={edge} dark={dark} 的 key 不能是 0"
+                );
+            }
         }
     }
 
     /// 占位图本身能生成且尺寸自洽（AC-1.4：不能是空白方块）。
     ///
     /// 只测**真实会出现**的边长（48 Epx 在 96/120/144/192 dpi 下 = 48/60/72/96 Px）。
-    /// 1 px 的退化情形由 `meowody-media` 的 `placeholder_size_one_does_not_panic` 守着
-    /// —— 那个尺寸下画不下音符，只能保证不 panic。
+    /// 占位图为透明底 + 单色矢量图形，四角保持全透明，中央区域有非透明图形。
+    /// 1 px 的退化情形由 `meowody-media` 的 `placeholder_size_one_does_not_panic` 守着。
     #[test]
     fn placeholder_artwork_is_not_blank() {
         for edge in [48u32, 60, 72, 96] {
-            let a = meowody_media::artwork::placeholder(edge);
-            assert!(a.is_consistent(), "{edge} px 占位图字节数与宽高不一致");
-            assert_eq!(a.width, edge);
-            assert_eq!(a.height, edge);
-            // 至少要有不透明像素（否则等于没画）。
-            let opaque = a.rgba.chunks(4).filter(|p| p[3] > 0).count();
-            assert!(opaque > 0, "{edge} px 占位图全透明");
-            // 也要有**非底色**的像素（音符），否则就是个纯色方块。
-            let first = &a.rgba[0..4];
-            let distinct = a.rgba.chunks(4).any(|p| p != first);
-            assert!(distinct, "{edge} px 占位图只有一种颜色（没有画音符）");
+            for dark in [false, true] {
+                let a = meowody_media::artwork::placeholder(edge, dark);
+                assert!(a.is_consistent(), "{edge} px 占位图字节数与宽高不一致");
+                assert_eq!(a.width, edge);
+                assert_eq!(a.height, edge);
+                let drawn = a.rgba.chunks(4).filter(|p| p[3] > 0).count();
+                assert!(drawn > 50, "{edge} px dark={dark} 占位图没有画出来");
+                assert_eq!(a.rgba[3], 0, "左上角应保持透明（无背景方块）");
+            }
         }
     }
 
@@ -14723,6 +14566,18 @@ mod tests {
         );
     }
 
+    /// 封面 hover 提亮系数：0 ⇒ 原图，1 ⇒ +10%，越界 / 非有限值安全夹取。
+    #[test]
+    fn cover_hover_boost_is_gentle_and_bounded() {
+        assert_eq!(cover_hover_boost(0.0), 1.0);
+        assert!((cover_hover_boost(1.0) - 1.10).abs() < 1e-6);
+        assert!((cover_hover_boost(0.5) - 1.05).abs() < 1e-6);
+        assert_eq!(cover_hover_boost(-1.0), 1.0, "负值不能压暗");
+        assert_eq!(cover_hover_boost(9.0), 1.10, "越界夹到 1");
+        assert_eq!(cover_hover_boost(f32::NAN), 1.0, "NaN 按未悬停");
+        assert_eq!(cover_hover_boost(f32::INFINITY), 1.0, "非有限值按未悬停");
+    }
+
     /// 批次 2：主线程取样间隔随 `sample_hz` 变；默认 20Hz 仍是旧 50ms。
     #[test]
     fn spectrum_poll_interval_follows_sample_hz() {
@@ -15100,7 +14955,7 @@ mod tests {
             "未作废簿记时 key 相等 ⇒ 决策 Same ⇒ 新 GPU 永远收不到封面（白块根因）"
         );
         // 占位符同理：重建前若正显示占位符，旧 cover_key 也正好等于 placeholder key。
-        let ph_key = placeholder_fingerprint(96);
+        let ph_key = placeholder_fingerprint(96, true);
         assert_eq!(decide_cover_commit(ph_key, ph_key, None, true, 100), CoverCommit::Same);
 
         // forget_cover_upload 之后（cover_key=0, cover_fade=None, cover_shown=None）：
@@ -15259,11 +15114,7 @@ mod tests {
         // v2.1 B4：封面/遮罩改用浮点边界版（悬停上浮不再提前取整）。
         let norm = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace() && *c != ',').collect() };
         let prod_norm = norm(prod);
-        let cover = prod_norm
-            .find(&norm(
-                "scene.push_image_f32(cover_x0, cover_y0, cover_x1, cover_y1, tint)",
-            ))
-            .expect("封面绘制");
+        let cover = prod_norm.find("scene.push_image_boost_f32(").expect("封面绘制");
         let scrim = prod_norm
             .find(&norm(
                 "scene.push_round_rect_f32(cover_x0, cover_y0, cover_x1, cover_y1, radius, theme.surface.with_alpha(scrim_alpha))",
@@ -23021,7 +22872,10 @@ mod batch7_scene_tests {
         ));
         // 批次 8 三修复之一：主题墨色不再进入歌词着色（`ink_override` 注入点已删除）。
         assert!(!prod.contains("style.ink_override"));
-        assert!(prod.contains("if hover_progress > 0.0 {"));
+        // 封面悬停改为「贴图自身轻微提亮」，不得回退到内框线 / 悬停底板。
+        assert!(prod.contains("scene.push_image_boost_f32("));
+        assert!(prod.contains("cover_hover_boost(hover_progress)"));
+        assert!(!prod.contains("push_cover_hover_sheen"), "悬停内框线已删除，不得回潮");
     }
 
     /// 批次 8：歌词默认不透明度直接采用全局 Default（lit a255 / rest 80% a204），
@@ -23221,7 +23075,8 @@ mod batch7_scene_tests {
         let body = &tail[..end];
         for needle in [
             "let theme = self.display_theme(now);",
-            "scene.push_image_f32(cover_x0, cover_y0, cover_x1, cover_y1, tint);",
+            "scene.push_image_boost_f32(",
+            "cover_hover_boost(hover_progress)",
             "COVER_PRESS_DIM_ALPHA",
             "scene.push_round_rect_f32(",
         ] {

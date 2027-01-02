@@ -15,7 +15,7 @@
 ;   ISCC.exe installer\meowody.iss   （用已安装的 Inno Setup 7 的 ISCC，或用其完整路径）
 
 #define AppName        "Meowody"
-#define AppVersion     "2.6.1"
+#define AppVersion     "2.6.2"
 #define AppPublisher   "YunQian"
 #define AppURL         "https://github.com/YunQian92111/Meowody"
 #define AppExeName     "meowody.exe"

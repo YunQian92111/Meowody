@@ -241,58 +241,327 @@ pub fn artwork_from_rgba(width: u32, height: u32, rgba: Vec<u8>, accent: [u8; 3]
     }
 }
 
+/// 无封面占位图的图形造型（透明底、单色矢量绘制）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderGlyph {
+    /// 眠猫线稿：猫脸闭合轮廓 + 两道闭眼弧线 + 小鼻。
+    SleepCat,
+    /// 猫脸剪影：平滑猫耳与脸颊实心轮廓，圆眼镂空。
+    CatHead,
+    /// 头戴耳机：圆弧头梁 + 双侧圆角耳罩（内侧镂空）。
+    Headphones,
+}
+
+/// 当前选用的占位图造型（切换方案只改这一处常量）。
+pub const PLACEHOLDER_GLYPH: PlaceholderGlyph = PlaceholderGlyph::SleepCat;
+
 /// 生成「无封面」时用的占位图（AC-1.4：不出现空白方块）。
 ///
-/// 画一个圆角矩形底 + 一个音符符号（用像素画，不依赖字体）。
-pub fn placeholder(size: u32) -> Artwork {
+/// 画的是**透明底 + 单色图形**：
+/// - `dark = true`（深色任务栏）：画浅银白渐变图形；
+/// - `dark = false`（浅色任务栏）：画深墨灰渐变图形。
+///
+/// 像素按**预乘 alpha** 写入：封面着色器（`mode = 1`）直接输出
+/// `tex.rgb * tint * a, tex.a * a`，而管线是 `PREMULTIPLIED_ALPHA_BLENDING`，
+/// 所以透明像素必须为 `(0, 0, 0, 0)`，半透明边缘的 RGB 也要乘过覆盖率。
+pub fn placeholder(size: u32, dark: bool) -> Artwork {
+    placeholder_with_glyph(size, dark, PLACEHOLDER_GLYPH)
+}
+
+/// 指定造型生成占位图（`placeholder` 的实现入口，便于预览全部候选造型）。
+pub fn placeholder_with_glyph(size: u32, dark: bool, glyph: PlaceholderGlyph) -> Artwork {
     let size = size.max(1);
-    let mut rgba = vec![0u8; (size as usize) * (size as usize) * 4];
     let c = size as f32;
-    // 背景：深灰圆角方块
+    let mut rgba = vec![0u8; (size as usize) * (size as usize) * 4];
+
+    // 预生成矢量骨架（0..1 归一化坐标），逐像素只求 SDF，不依赖字体或图片文件。
+    let geom = GlyphGeometry::build(glyph);
+
     for y in 0..size {
+        let py = (y as f32 + 0.5) / c;
         for x in 0..size {
-            let dx = (x as f32 + 0.5) - c / 2.0;
-            let dy = (y as f32 + 0.5) - c / 2.0;
-            let in_square = dx.abs() < c / 2.0 - 1.0 && dy.abs() < c / 2.0 - 1.0;
-            if !in_square {
-                continue;
+            let px = (x as f32 + 0.5) / c;
+            let sd = geom.signed_distance(px, py);
+            let cov = (0.5 - sd * c).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue; // 保持 (0,0,0,0) 透明
             }
+            // 纵向单色渐变：深色任务栏浅银白，浅色任务栏深墨灰
+            let (top, bot) = if dark {
+                ([255.0_f32, 255.0, 255.0], [0xD9 as f32, 0xDE as f32, 0xE8 as f32])
+            } else {
+                (
+                    [0x32 as f32, 0x38 as f32, 0x46 as f32],
+                    [0x16 as f32, 0x19 as f32, 0x22 as f32],
+                )
+            };
+            let t = py.clamp(0.0, 1.0);
             let at = ((y * size + x) * 4) as usize;
-            rgba[at] = 0x33;
-            rgba[at + 1] = 0x33;
-            rgba[at + 2] = 0x38;
-            rgba[at + 3] = 0xFF;
-        }
-    }
-    // 音符：一个实心圆 + 一根竖线（简化的八分音符）
-    let note_r = (c * 0.13).max(1.5);
-    let cx = c * 0.38;
-    let cy = c * 0.68;
-    let stem_x = (c * 0.48) as u32;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = (x as f32 + 0.5) - cx;
-            let dy = (y as f32 + 0.5) - cy;
-            let in_head = (dx * dx + dy * dy).sqrt() <= note_r;
-            let in_stem = x >= stem_x
-                && x < stem_x + (c * 0.04).max(1.0) as u32
-                && (y as f32) > c * 0.25
-                && (y as f32) < c * 0.70;
-            if in_head || in_stem {
-                let at = ((y * size + x) * 4) as usize;
-                rgba[at] = 0xC8;
-                rgba[at + 1] = 0xC8;
-                rgba[at + 2] = 0xD0;
-                rgba[at + 3] = 0xFF;
+            for (out_byte, (&tc, &bc)) in rgba[at..at + 3].iter_mut().zip(top.iter().zip(bot.iter())) {
+                let straight = tc + (bc - tc) * t;
+                // 预乘：RGB 乘覆盖率
+                *out_byte = (straight * cov).round().clamp(0.0, 255.0) as u8;
             }
+            rgba[at + 3] = (255.0 * cov).round().clamp(0.0, 255.0) as u8;
         }
     }
+
     Artwork {
         width: size,
         height: size,
         rgba,
         accent: [0x60, 0x70, 0x90],
     }
+}
+
+struct GlyphGeometry {
+    glyph: PlaceholderGlyph,
+    cat_poly: Vec<(f32, f32)>,
+    left_eye_arc: Vec<(f32, f32)>,
+    right_eye_arc: Vec<(f32, f32)>,
+    nose_tri: [(f32, f32); 3],
+}
+
+fn push_cubic(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), steps: usize) {
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let u = 1.0 - t;
+        let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0;
+        let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1;
+        out.push((x, y));
+    }
+}
+
+fn push_quad(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), steps: usize) {
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let u = 1.0 - t;
+        let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+        let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+        out.push((x, y));
+    }
+}
+
+/// 右半猫脸三次贝塞尔轮廓（从顶部两耳之间的谷底到下巴中心），镜像得完整猫头。
+fn cat_half_curve() -> Vec<(f32, f32)> {
+    let mut half = vec![(0.5, 0.388)];
+    push_cubic(
+        &mut half,
+        (0.5, 0.388),
+        (0.575, 0.388),
+        (0.695, 0.205),
+        (0.770, 0.168),
+        32,
+    );
+    push_cubic(
+        &mut half,
+        (0.770, 0.168),
+        (0.802285, 0.152073),
+        (0.845, 0.455),
+        (0.870, 0.580),
+        40,
+    );
+    push_cubic(
+        &mut half,
+        (0.870, 0.580),
+        (0.882, 0.705),
+        (0.665, 0.798),
+        (0.5, 0.798),
+        40,
+    );
+    half
+}
+
+fn transform_poly(pts: &[(f32, f32)], scale: f32, cx: f32, cy: f32) -> Vec<(f32, f32)> {
+    pts.iter()
+        .map(|&(x, y)| (cx + (x - 0.5) * scale, cy + (y - 0.5) * scale))
+        .collect()
+}
+
+impl GlyphGeometry {
+    fn build(glyph: PlaceholderGlyph) -> Self {
+        let base_half = cat_half_curve();
+        let mut base_full = base_half.clone();
+        if base_half.len() > 2 {
+            for &(x, y) in base_half[1..base_half.len() - 1].iter().rev() {
+                base_full.push((1.0 - x, y));
+            }
+        }
+
+        // P3 猫脸剪影：scale=0.74, 中心 (0.5, 0.52)
+        let cat_poly = transform_poly(&base_full, 0.74, 0.5, 0.52);
+
+        let make_eye_arc = |ex: f32| -> Vec<(f32, f32)> {
+            let cx_e = 0.5 + (ex - 0.5) * 0.78;
+            let cy_e = 0.525 + (0.575 - 0.5) * 0.78;
+            let mut v = Vec::new();
+            push_quad(
+                &mut v,
+                (cx_e - 0.036, cy_e - 0.016),
+                (cx_e, cy_e + 0.020),
+                (cx_e + 0.036, cy_e - 0.016),
+                24,
+            );
+            v
+        };
+        let left_eye_arc = make_eye_arc(0.385);
+        let right_eye_arc = make_eye_arc(0.615);
+
+        let nx = 0.5_f32;
+        let ny = 0.525 + (0.665 - 0.5) * 0.78;
+        let nr = 0.019 * 0.78;
+        let nose_tri = [
+            (nx - nr, ny - nr * 0.55),
+            (nx + nr, ny - nr * 0.55),
+            (nx, ny + nr * 0.85),
+        ];
+
+        // cat_poly 复用同一个字段：SleepCat 存描边用的外轮廓（scale 0.78），CatHead 存实心剪影（scale 0.74）。
+        let cat_poly = if glyph == PlaceholderGlyph::SleepCat {
+            transform_poly(&base_full, 0.78, 0.5, 0.525)
+        } else {
+            cat_poly
+        };
+
+        Self {
+            glyph,
+            cat_poly,
+            left_eye_arc,
+            right_eye_arc,
+            nose_tri,
+        }
+    }
+
+    fn signed_distance(&self, px: f32, py: f32) -> f32 {
+        match self.glyph {
+            PlaceholderGlyph::SleepCat => {
+                let sw_half = 0.033 * 0.5;
+                let outline_sd = polyline_sd(px, py, &self.cat_poly, true).abs() - sw_half;
+                let e1 = polyline_sd(px, py, &self.left_eye_arc, false) - 0.0155;
+                let e2 = polyline_sd(px, py, &self.right_eye_arc, false) - 0.0155;
+                let tri_sd = triangle_sd(px, py, self.nose_tri[0], self.nose_tri[1], self.nose_tri[2]) - 0.002;
+                outline_sd.min(e1).min(e2).min(tri_sd)
+            }
+            PlaceholderGlyph::CatHead => {
+                let s = 0.74;
+                let cx = 0.5;
+                let cy = 0.52;
+                let map = |x: f32, y: f32| (cx + (x - 0.5) * s, cy + (y - 0.5) * s);
+                let body = polygon_sd_closed(px, py, &self.cat_poly);
+                let (ex1, ey1) = map(0.382, 0.575);
+                let (ex2, ey2) = map(0.618, 0.575);
+                let e1 = ellipse_sd(px, py, ex1, ey1, 0.033 * s, 0.043 * s);
+                let e2 = ellipse_sd(px, py, ex2, ey2, 0.033 * s, 0.043 * s);
+                body.max(-e1).max(-e2)
+            }
+            PlaceholderGlyph::Headphones => {
+                let cx = 0.5_f32;
+                let cy = 0.545_f32;
+                let radius = 0.265_f32;
+                let r = ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt();
+                let band = ((r - radius).abs() - 0.052 * 0.5).max(py - (cy + 0.005));
+                let mut cups_sd = f32::MAX;
+                for sx in [-1.0_f32, 1.0] {
+                    let sxc = 0.5 + sx * radius;
+                    let outer = rrect_sd(px, py, sxc, 0.585, 0.084, 0.132, 0.075);
+                    let inner = rrect_sd(px, py, sxc, 0.585, 0.040, 0.084, 0.038);
+                    let shell = outer.max(-inner);
+                    cups_sd = cups_sd.min(shell);
+                }
+                band.min(cups_sd)
+            }
+        }
+    }
+}
+
+fn rrect_sd(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r
+}
+
+fn ellipse_sd(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let k = ((px - cx) / rx).hypot((py - cy) / ry);
+    (k - 1.0) * rx.min(ry)
+}
+
+fn seg_dist_sq(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let vx = x2 - x1;
+    let vy = y2 - y1;
+    let wx = px - x1;
+    let wy = py - y1;
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 > 1e-12 {
+        ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = wx - t * vx;
+    let dy = wy - t * vy;
+    dx * dx + dy * dy
+}
+
+/// 点到折线的最短距离（`closed = true` 时首尾相连）。
+fn polyline_sd(px: f32, py: f32, pts: &[(f32, f32)], closed: bool) -> f32 {
+    let n = pts.len();
+    if n == 0 {
+        return 1.0;
+    }
+    if n == 1 {
+        return (px - pts[0].0).hypot(py - pts[0].1);
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut best = f32::MAX;
+    for i in 0..segs {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % n];
+        let d2 = seg_dist_sq(px, py, x1, y1, x2, y2);
+        if d2 < best {
+            best = d2;
+        }
+    }
+    best.sqrt()
+}
+
+/// 闭合多边形有符号距离（内负外正），单次遍历同时算内外与最近边距离。
+fn polygon_sd_closed(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
+    let n = poly.len();
+    if n < 3 {
+        return 1.0;
+    }
+    let mut min_d2 = f32::MAX;
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[j];
+        let d2 = seg_dist_sq(px, py, x1, y1, x2, y2);
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+        if (y1 > py) != (y2 > py) {
+            let x_cross = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+            if px < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    let d = min_d2.sqrt();
+    if inside { -d } else { d }
+}
+
+fn triangle_sd(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    let cross = |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    let d1 = cross(a.0, a.1, b.0, b.1, px, py);
+    let d2 = cross(b.0, b.1, c.0, c.1, px, py);
+    let d3 = cross(c.0, c.1, a.0, a.1, px, py);
+    let inside = !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0));
+    let d = seg_dist_sq(px, py, a.0, a.1, b.0, b.1)
+        .min(seg_dist_sq(px, py, b.0, b.1, c.0, c.1))
+        .min(seg_dist_sq(px, py, c.0, c.1, a.0, a.1))
+        .sqrt();
+    if inside { -d } else { d }
 }
 
 #[cfg(test)]
@@ -385,20 +654,77 @@ mod tests {
         assert!(r > 100 && r < 160, "应接近 128：{r}");
     }
 
-    /// AC-1.4：占位符必须有非透明像素（不能是空白方块）。
+    /// AC-1.4：占位符必须画出非透明图形，同时背景保持透明（无底色方块）。
     #[test]
     fn ac_1_4_placeholder_is_not_blank() {
-        let p = placeholder(72);
-        assert_eq!((p.width, p.height), (72, 72));
-        assert!(p.is_consistent());
-        let opaque = p.rgba.chunks(4).filter(|c| c[3] == 0xFF).count();
-        assert!(opaque > 1000, "占位符不透明像素太少：{opaque}");
+        for glyph in [
+            PlaceholderGlyph::SleepCat,
+            PlaceholderGlyph::CatHead,
+            PlaceholderGlyph::Headphones,
+        ] {
+            for dark in [true, false] {
+                let p = placeholder_with_glyph(72, dark, glyph);
+                assert_eq!((p.width, p.height), (72, 72));
+                assert!(p.is_consistent());
+                let non_transparent = p.rgba.chunks(4).filter(|c| c[3] > 0).count();
+                let transparent = p.rgba.chunks(4).filter(|c| c[3] == 0).count();
+                assert!(
+                    non_transparent > 150,
+                    "{glyph:?} dark={dark} 图形像素太少：{non_transparent}"
+                );
+                assert!(transparent > 500, "{glyph:?} dark={dark} 背景未透明：{transparent}");
+                // 四角必须在图形之外（完全透明）
+                for (x, y) in [(0u32, 0u32), (71, 0), (0, 71), (71, 71)] {
+                    let at = ((y * 72 + x) * 4) as usize;
+                    assert_eq!(p.rgba[at + 3], 0, "{glyph:?} 角点 ({x},{y}) 不透明");
+                }
+                // 预乘不变量：r,g,b 均不超过 a
+                for c in p.rgba.chunks(4) {
+                    assert!(
+                        c[0] <= c[3] && c[1] <= c[3] && c[2] <= c[3],
+                        "{glyph:?} 违反预乘约束：{c:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 深浅两套配色：深色任务栏的图形明显亮于浅色任务栏，且两套 key 应区分。
+    #[test]
+    fn placeholder_dark_mode_draws_light_glyph() {
+        for glyph in [
+            PlaceholderGlyph::SleepCat,
+            PlaceholderGlyph::CatHead,
+            PlaceholderGlyph::Headphones,
+        ] {
+            let d = placeholder_with_glyph(72, true, glyph);
+            let l = placeholder_with_glyph(72, false, glyph);
+            let mut checked = 0;
+            for (dc, lc) in d.rgba.chunks(4).zip(l.rgba.chunks(4)) {
+                if dc[3] > 200 && lc[3] > 200 {
+                    assert!(dc[0] > 180, "深色模式图形应为浅色：{dc:?}");
+                    assert!(lc[0] < 90, "浅色模式图形应为深色：{lc:?}");
+                    checked += 1;
+                }
+            }
+            assert!(checked > 50, "{glyph:?} 实心像素不足，无法验证配色");
+        }
     }
 
     #[test]
     fn placeholder_size_one_does_not_panic() {
-        let p = placeholder(1);
-        assert_eq!(p.rgba.len(), 4);
+        for glyph in [
+            PlaceholderGlyph::SleepCat,
+            PlaceholderGlyph::CatHead,
+            PlaceholderGlyph::Headphones,
+        ] {
+            for size in [1u32, 2, 3, 7, 16] {
+                for dark in [true, false] {
+                    let p = placeholder_with_glyph(size, dark, glyph);
+                    assert_eq!(p.rgba.len(), (size * size * 4) as usize);
+                }
+            }
+        }
     }
 
     #[test]

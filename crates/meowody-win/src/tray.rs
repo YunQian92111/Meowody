@@ -449,11 +449,42 @@ impl std::fmt::Display for TrayError {
 
 impl std::error::Error for TrayError {}
 
-/// 内置图标：32×32 的 RGBA，画一个简单的「音符条」。
+/// 托盘图标：32×32 的 RGBA。
 ///
-/// 为什么要内置而不是读文件：AC-NF1.4 要求单文件无外部资源；
-/// `winresource`（M9）会把图标嵌进 exe，托盘图标可以直接从同一份字节生成。
+/// 优先从当前 exe 资源里提取内嵌的 `assets/meowody.ico`（`winresource` 在构建期嵌入），
+/// 这样 exe、安装器、托盘三处始终是同一枚应用图标；单测进程没有图标资源，
+/// 或资源提取失败时，退回下面程序内绘制的兜底图标（不读外部文件，满足单文件约束）。
 fn builtin_icon() -> Result<Icon, TrayError> {
+    if let Some(rgba) = exe_icon_rgba_32() {
+        return Icon::from_rgba(rgba, 32, 32).map_err(|e| TrayError(format!("生成图标失败：{e}")));
+    }
+    fallback_icon()
+}
+
+/// 从当前 exe 提取应用图标并缩放到 32×32（最近邻，直通 alpha）。
+fn exe_icon_rgba_32() -> Option<Vec<u8>> {
+    const SIZE: u32 = 32;
+    let exe = std::env::current_exe().ok()?;
+    let icon = crate::appicon::extract_icon_from_exe(&exe.to_string_lossy())?;
+    if !icon.is_consistent() || icon.width == 0 || icon.height == 0 {
+        return None;
+    }
+    let (w, h) = (icon.width as usize, icon.height as usize);
+    let mut out = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let sx = (x as usize * w) / SIZE as usize;
+            let sy = (y as usize * h) / SIZE as usize;
+            let src = (sy * w + sx) * 4;
+            let dst = ((y * SIZE + x) * 4) as usize;
+            out[dst..dst + 4].copy_from_slice(&icon.rgba[src..src + 4]);
+        }
+    }
+    Some(out)
+}
+
+/// 兜底图标：32×32 的 RGBA，深色圆底 + 三根浅色竖条（取不到 exe 图标时才出现）。
+fn fallback_icon() -> Result<Icon, TrayError> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
     // 深色圆角底 + 三根竖条（模拟媒体条）

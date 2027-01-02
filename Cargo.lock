@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "meowody"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "meowody-app",
  "meowody-win",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-app"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "directories",
  "meowody-audio",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-audio"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "crossbeam-channel",
  "meowody-core",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-core"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-lyrics"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "base64",
  "crossbeam-channel",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-media"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-render"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "meowody-win"
-version = "2.6.1"
+version = "2.6.2"
 dependencies = [
  "cosmic-text",
  "meowody-core",

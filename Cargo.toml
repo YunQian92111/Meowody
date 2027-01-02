@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.6.1"
+version = "2.6.2"
 edition = "2024"
 rust-version = "1.92"      # 由 tray-icon/muda 决定，不要降
 license = "GPL-3.0-only"
@@ -33,13 +33,13 @@ repository = "https://github.com/YunQian92111/Meowody"
 # `wildcards = "deny"` 会判为通配依赖（M0 实测：allow-wildcard-paths 对
 # `{ workspace = true }` 继承的 path 依赖不生效）。带 version 后既是 path 依赖、
 # 又有精确版本区间，规则与发布用的约定一致。
-meowody-core = { version = "2.6.1", path = "crates/meowody-core" }
-meowody-win = { version = "2.6.1", path = "crates/meowody-win" }
-meowody-render = { version = "2.6.1", path = "crates/meowody-render" }
-meowody-media = { version = "2.6.1", path = "crates/meowody-media" }
-meowody-audio = { version = "2.6.1", path = "crates/meowody-audio" }
-meowody-lyrics = { version = "2.6.1", path = "crates/meowody-lyrics" }
-meowody-app = { version = "2.6.1", path = "crates/meowody-app" }
+meowody-core = { version = "2.6.2", path = "crates/meowody-core" }
+meowody-win = { version = "2.6.2", path = "crates/meowody-win" }
+meowody-render = { version = "2.6.2", path = "crates/meowody-render" }
+meowody-media = { version = "2.6.2", path = "crates/meowody-media" }
+meowody-audio = { version = "2.6.2", path = "crates/meowody-audio" }
+meowody-lyrics = { version = "2.6.2", path = "crates/meowody-lyrics" }
+meowody-app = { version = "2.6.2", path = "crates/meowody-app" }
 
 # ---- M2 引入（渲染 + 呈现）----
 # wgpu 只开 dx12 后端：本产品只跑 Windows，关掉 vulkan/gles/metal/webgpu 可显著缩短
