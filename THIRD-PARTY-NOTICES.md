@@ -6,7 +6,7 @@ Meowody 本身以 GNU General Public License v3.0 only（`GPL-3.0-only`）发布
 
 特别感谢 **AF-Desktop** 及其前代 **AF Media Bar**（作者 AmorFate）在任务栏媒体条交互与界面设计上给予 Meowody 的启发，以及 AmorFate 的开源分享：
 
-- AF-Desktop（Rust 版本）：<https://github.com/AmorFate/AF-Desktop>，GPL-3.0-only。
+- AF-Desktop（Rust 版本）：<https://github.com/af-desktop/AF-Desktop>，GPL-3.0-only。
 - 旧版 AF Media Bar：MIT License。
 
 Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合作或背书关系。若版本引入或复用其他项目的代码，将在本文件中补充相应的许可证与版权声明。
