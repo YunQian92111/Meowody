@@ -55,7 +55,7 @@ Meowody 不是 AF-Desktop 的官方版本，与 AmorFate 不存在隶属、合�
 
 ### 1.3 播放器位置时钟代码复用（GPL-3.0-only，commit `4551aff`，v2.8.0 增强）
 
-为修正部分客户端在任务栏歌词与进度上的不同步（其 SMTC `TimelineProperties` 恒报 0），经用户明确授权放开「不读进程内存」限制（仅限播放位置同步），整体移植/改编了 AF-Desktop commit `4551aff` 的只读播放时钟。所有 Win32 调用均为只读（`ReadProcessMemory` / `VirtualQueryEx` / Toolhelp 模块枚举），不写进程内存、不注入、不读注册表或浏览器数据。文件头均保留 SPDX 与来源注释，原版权归 AmorFate 及贡献者所有：
+为修正部分客户端在任务栏歌词与进度上的不同步（其 SMTC `TimelineProperties` 恒报 0），整体移植/改编了 AF-Desktop commit `4551aff` 的只读播放时钟。所有 Win32 调用均为只读（`ReadProcessMemory` / `VirtualQueryEx` / Toolhelp 模块枚举），不写进程内存、不注入、不读注册表或浏览器数据。文件头均保留 SPDX 与来源注释，原版权归 AmorFate 及贡献者所有：
 
 - `crates/meowody-media/src/kugou/adapter.rs` ← `apps/af-runtime/src/kugou.rs`（PE 构建指纹布局、双读一致校验、私有内存时长扫描、签名回退；按本机酷狗 `20.1.75.28047` 适配了主进程单例根指针校验与 `kgplayer.dll + 0x3949f8` 的 f64 秒进度读取）
 - `crates/meowody-media/src/kugou/media_kugou.rs` ← `apps/af-runtime/src/media/kugou.rs`（酷狗独立读数与 SMTC 优先合并）
